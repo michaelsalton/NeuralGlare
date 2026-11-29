@@ -28,6 +28,12 @@
 | Ray follow-up: glow beyond 9 px symmetrised, the rest exact | 0.0048 | 0.0065 | 0.0317 | 6.62x | 1.97e-04 | 1.10e-02 | -0.02% |
 | Ray follow-up: rays beyond 9 px symmetric in shape, exact in light per ray | 0.0156 | 0.0305 | 0.0396 | 2.54x | 2.26e-03 | 2.17e-02 | -0.00% |
 | Ray profile: rays beyond 9 px symmetric across, exact in light per ray and segment | 0.0139 | 0.0279 | 0.0370 | 2.66x | 2.20e-03 | 2.12e-02 | -0.00% |
+| Ray cross-section: exact profile per 1 px of radius and channel (floor) | 0.0023 | 0.0023 | 0.0025 | 1.08x | 3.78e-05 | 2.58e-05 | -0.00% |
+| Ray cross-section: one Gaussian line per ray and channel | 0.0144 | 0.0153 | 0.0301 | 2.09x | 1.36e-03 | 4.90e-03 | -0.00% |
+| Ray cross-section: line + flat glow | 0.0129 | 0.0142 | 0.0262 | 2.03x | 8.15e-04 | 2.39e-03 | -0.00% |
+| Ray cross-section: line + Gaussian skirt | 0.0125 | 0.0136 | 0.0204 | 1.63x | 7.47e-04 | 1.18e-03 | -0.00% |
+| Ray cross-section: line + Lorentzian skirt | 0.0118 | 0.0131 | 0.0202 | 1.72x | 7.12e-04 | 1.14e-03 | -0.00% |
+| Ray cross-section: line + Lorentzian skirt + flat glow | 0.0125 | 0.0136 | 0.0189 | 1.52x | 5.70e-04 | 8.78e-04 | -0.00% |
 
 Each oracle is the exact reference with one feature removed from every PSF. The ring-mean oracles aren't ceilings (see the module docstring); the ring-median ones are the best round kernels in the absolute log loss. Medians over the 35 point-grid windows (254 px), as train_points.py.
 
@@ -105,3 +111,22 @@ Pre-registered questions (decision log 2026-11-17, ray profile oracle):
 - centre control: < 0.01 at the source nearest H = 0: **True**
 - validity: rays_far_profile <= rays_far_bright + 0.001 in every bin: **True**
 - along-ray gain (rays_far_bright - rays_far_profile, edge) +0.0026 vs across-ray remainder (rays_far_profile edge - floor 0.0047) +0.0323: **across** (across the ray: an angle-dependent per-ray blur); within 0.005: **False**
+
+Ray cross-section oracle (decision log 2026-11-26): far rays (r >= 9 px) rebuilt per ray and channel from a cross-section class with parameters linear in ln(r / 16 px), the light per 1 px of radius exact.
+
+| Oracle | FLIP c / m / e | Energy, edge |
+|---|---|---|
+| `xs_exact` | 0.0023 / 0.0023 / 0.0025 | -0.00 % |
+| `xs_line` | 0.0144 / 0.0153 / 0.0301 | -0.00 % |
+| `xs_line_bg` | 0.0129 / 0.0142 / 0.0262 | -0.00 % |
+| `xs_line_skirt` | 0.0125 / 0.0136 / 0.0204 | -0.00 % |
+| `xs_line_cskirt` | 0.0118 / 0.0131 / 0.0202 | -0.00 % |
+| `xs_line_cskirt_bg` | 0.0125 / 0.0136 / 0.0189 | -0.00 % |
+| `ray_bright` (the model) | 0.0317 / 0.0384 / 0.0659 | |
+
+Pre-registered questions (decision log 2026-11-26, ray cross-section oracle):
+- control: xs_exact < 0.01 in every bin: **True**
+- line gap (model - xs_line): +0.0173 / +0.0231 / +0.0359
+- best class: **xs_line_cskirt_bg**, remainder over the floor +0.0101 / +0.0113 / +0.0164; enough (<= 0.005 at centre and edge): **False**
+- first fix: centre **line**, mid **line**, edge **line**
+- fits at r = 16 px (xs_line_cskirt_bg, medians): centre: line_sigma_px 0.392, line_sigma_slope -0.0061, skirt_weight 0.112, skirt_gamma_px 0.572, glow_per_px 7.64e-06; mid: line_sigma_px 0.424, line_sigma_slope -0.0295, skirt_weight 0.109, skirt_gamma_px 0.688, glow_per_px 6.91e-06; edge: line_sigma_px 0.385, line_sigma_slope 0.249, skirt_weight 0.442, skirt_gamma_px 0.708, glow_per_px 9.58e-06
