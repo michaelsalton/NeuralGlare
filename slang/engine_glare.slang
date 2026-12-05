@@ -121,6 +121,16 @@ StructuredBuffer<float> _GlareParams;
 RWTexture2D<float4> _Target;
 RWTexture2DArray<float4> _RayStackOut;   // StreakToStack only: written at slice _Ray
 
+// The splats (glare.slang splat_ray_*; decision log 2026-12-04, engine build)
+Texture2D<float4> _SplatEven;                 // SpikeCompositeStackSplat: each family's splat sum
+Texture2D<float4> _SplatOdd;
+RWStructuredBuffer<uint> _SplatCount;         // [0]: sources SplatDetect found (can pass the capacity)
+RWStructuredBuffer<float4> _SplatSources;     // 2 per source: (texel, 0, 0), (s L, 0)
+RWBuffer<uint> _SplatArgs;                    // SplatSetup: [0..3] draw args, [4..6] SplatRays' groups
+RWStructuredBuffer<float4> _SplatRaysOut;     // SplatRays: SPLAT_RECORD per (source, ray), family-major
+RWStructuredBuffer<float4> _SplatCornersOut;  // SplatRays: 2 per (source, ray), its quad's 4 corners
+StructuredBuffer<float4> _SplatRays;          // SplatLine: _SplatRaysOut
+
 // Upsample only: this level's network in _GlareParams, k * PARAM_COUNT.
 // Declared by the engine wrapper (e.g. `int _ParamOffset;` before the #include), not here:
 // slangc wraps every uniform in a struct inside a cbuffer, which Unity's reflection rejects
@@ -160,6 +170,15 @@ float ray_scale()
     __target_switch
     {
     case hlsl: __intrinsic_asm "(_RayScale)";
+    }
+}
+
+// Splat passes only: how many sources the buffers hold. Declared by the wrapper, as _ParamOffset.
+int splat_capacity()
+{
+    __target_switch
+    {
+    case hlsl: __intrinsic_asm "(_SplatCapacity)";
     }
 }
 
@@ -355,4 +374,111 @@ void SpikeCompositeStack(uint3 id : SV_DispatchThreadID)
     BufferParams params = { _GlareParams };
     _Target[texel] = float4(spike_composite_stack(texel, size, base, rays, params, param_offset(),
                                                   ray_scale()), 1.0);
+}
+
+// ------------------------------------------------------------------------------------ splats
+// Analytic ray splats (glare.slang splat section; train_splat.py). Per frame:
+//   SplatDetect   every texel: s = splat_weight; _Target = (1 - s) src, the image the streak reads;
+//                 texels with s > 0 appended to _SplatSources (an atomic counter, so the order
+//                 varies between frames: the blended sums vary at float rounding).
+//   SplatSetup    one thread: the draw's and SplatRays' indirect arguments from the count.
+//   SplatRays     one thread per (source, ray): its record and quad.
+//   SplatLine     fragment: a record's light at a pixel, added (blend One One) into its family's sum.
+//   SpikeCompositeStackSplat   SpikeCompositeStack plus both splat sums.
+// A source past the capacity isn't splatted: it keeps all its light in the streak's input.
+
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void SplatDetect(uint3 id : SV_DispatchThreadID)
+{
+    int2 size = target_size();
+    int2 texel = int2(id.xy);
+    if (any(texel >= size))
+        return;
+    TextureImage src = { _Source };
+    float3 c = src.load(texel);
+    float s = splat_weight(texel, src);
+    if (s > 0.0)
+    {
+        uint i;
+        InterlockedAdd(_SplatCount[0], 1u, i);
+        if (i < uint(splat_capacity()))
+        {
+            _SplatSources[2 * i] = float4(float2(texel), 0.0, 0.0);
+            _SplatSources[2 * i + 1] = float4(s * c, 0.0);
+        }
+        else
+            s = 0.0;
+    }
+    _Target[texel] = float4((1.0 - s) * c, 1.0);
+}
+
+[shader("compute")]
+[numthreads(1, 1, 1)]
+void SplatSetup(uint3 id : SV_DispatchThreadID)
+{
+    uint n = min(_SplatCount[0], uint(splat_capacity()));
+    _SplatArgs[0] = 6u;                         // two triangles per quad
+    _SplatArgs[1] = n * uint(RAYS / 2);         // one instance per (source, ray) of a family
+    _SplatArgs[2] = 0u;
+    _SplatArgs[3] = 0u;
+    _SplatArgs[4] = (n * uint(RAYS) + 63u) / 64u;
+    _SplatArgs[5] = 1u;
+    _SplatArgs[6] = 1u;
+}
+
+// _Source: the input frame (its size). _ParamOffset: SpikeMLP's start. Record (source i, ray k)
+// at (k % 2) * capacity * RAYS / 2 + i * RAYS / 2 + k / 2: each family's draw reads its own run.
+[shader("compute")]
+[numthreads(64, 1, 1)]
+void SplatRays(uint3 id : SV_DispatchThreadID)
+{
+    uint cap = uint(splat_capacity());
+    uint i = id.x / uint(RAYS);
+    int ray = int(id.x % uint(RAYS));
+    if (i >= min(_SplatCount[0], cap))
+        return;
+    TextureImage src = { _Source };
+    BufferParams params = { _GlareParams };
+    int2 p = int2(_SplatSources[2 * i].xy);
+    float4 r[SPLAT_RECORD] = splat_ray_record(p, _SplatSources[2 * i + 1].rgb, src.size(), params,
+                                              param_offset(), ray);
+    uint rec = uint(ray % 2) * cap * uint(RAYS / 2) + i * uint(RAYS / 2) + uint(ray / 2);
+    [ForceUnroll]
+    for (int k = 0; k < SPLAT_RECORD; ++k)
+        _SplatRaysOut[rec * uint(SPLAT_RECORD) + uint(k)] = r[k];
+    float2 q[4] = splat_ray_corners(p, ray);
+    _SplatCornersOut[2 * rec] = float4(q[0], q[1]);
+    _SplatCornersOut[2 * rec + 1] = float4(q[2], q[3]);
+}
+
+// The fragment pass (vertex shader: the Unity wrapper, which places the quad from
+// _SplatCornersOut). rec: the record, flat. _ParamOffset: SpikeMLP's start.
+[shader("fragment")]
+float4 SplatLine(float4 pos : SV_Position, nointerpolation uint rec : TEXCOORD0) : SV_Target
+{
+    float4 r[SPLAT_RECORD];
+    [ForceUnroll]
+    for (int k = 0; k < SPLAT_RECORD; ++k)
+        r[k] = _SplatRays[rec * uint(SPLAT_RECORD) + uint(k)];
+    BufferParams params = { _GlareParams };
+    return float4(splat_ray_value(int2(floor(pos.xy)), r, params, param_offset()), 0.0);
+}
+
+// SpikeCompositeStack plus each family's splat sum (glare.slang spike_composite_stack_splat).
+[shader("compute")]
+[numthreads(8, 8, 1)]
+void SpikeCompositeStackSplat(uint3 id : SV_DispatchThreadID)
+{
+    int2 size = target_size();
+    int2 texel = int2(id.xy);
+    if (any(texel >= size))
+        return;
+    TextureImage base = { _Source };
+    TextureArray rays = { _RayStack };
+    TextureImage even = { _SplatEven };
+    TextureImage odd = { _SplatOdd };
+    BufferParams params = { _GlareParams };
+    _Target[texel] = float4(spike_composite_stack_splat(texel, size, base, rays, even, odd, params,
+                                                        param_offset(), ray_scale()), 1.0);
 }

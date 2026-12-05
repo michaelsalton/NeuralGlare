@@ -48,6 +48,21 @@ public float[N] softmax<let N : int>(float z[N])
     return w;
 }
 
+// log(sum exp z), shifted by the max so no exp overflows.
+[Differentiable]
+public float logsumexp<let N : int>(float z[N])
+{
+    float m = z[0];
+    [ForceUnroll]
+    for (int i = 1; i < N; ++i)
+        m = max(m, z[i]);
+    float sum = 0.0;
+    [ForceUnroll]
+    for (int i = 0; i < N; ++i)
+        sum += exp(z[i] - m);
+    return m + log(sum);
+}
+
 // One dense layer: y = W x + b, reading parameters starting at `offset`.
 [Differentiable]
 public float[Out] dense<let In : int, let Out : int, P : IParams>(P params, no_diff int offset,

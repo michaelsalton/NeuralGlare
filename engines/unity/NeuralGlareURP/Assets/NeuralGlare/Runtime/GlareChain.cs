@@ -21,13 +21,15 @@ namespace NeuralGlare
         public string spikeSource;                                  // "mip0" or "input"
         public int crossParamCount, crossTaps;                      // 0 without the cross filter
         public int brightParamCount;                                // 0 without per-ray brightness
-        public string rayStorage;                                   // "fp16": streak targets (rayA / rayB) RGBA16F; missing: fp32
+        public int lineParamCount;                                  // 0 without the splats (LineMLP)
+        public string rayStorage;                                  // "fp16": streak targets (rayA / rayB) RGBA16F; missing: fp32
                                                                     // (efficiency step 1a, decision log 2026-11-24; neuralglare.storage)
 
         public RenderTextureFormat RayFormat =>
             rayStorage == "fp16" ? RenderTextureFormat.ARGBHalf : RenderTextureFormat.ARGBFloat;
         public int SpikeFloats => spikeParamCount > 0 ? spikeParamCount + profileCount : 0;
-        public int FloatCount => levels * paramCount + SpikeFloats + crossParamCount + brightParamCount;
+        public int FloatCount => levels * paramCount + SpikeFloats + crossParamCount + brightParamCount
+                                 + lineParamCount;
 
         public static GlareLayout Parse(string json, string source)
         {
@@ -44,6 +46,8 @@ namespace NeuralGlare
                 throw new InvalidDataException($"{source}: cross filter without the spike term");
             if (layout.brightParamCount > 0 && layout.crossParamCount <= 0)
                 throw new InvalidDataException($"{source}: per-ray brightness without the cross filter");
+            if (layout.lineParamCount > 0 && (layout.brightParamCount <= 0 || layout.spikeSource != "input"))
+                throw new InvalidDataException($"{source}: splats (LineMLP) need per-ray brightness and rays from the input");
             if (!string.IsNullOrEmpty(layout.rayStorage) && layout.rayStorage != "fp16" && layout.rayStorage != "fp32")
                 throw new InvalidDataException($"{source}: rayStorage \"{layout.rayStorage}\", expected fp16 or fp32");
             // glare.slang PASSES / PROFILE_COUNT: 3 passes of 4 taps reach 0..63 texels. A 2a layout
@@ -56,7 +60,7 @@ namespace NeuralGlare
         public float[] ReadWeights(byte[] bytes, string source)
         {
             if (bytes.Length != FloatCount * sizeof(float))
-                throw new InvalidDataException($"{source}: {bytes.Length} bytes, the layout says {levels} levels of {paramCount} floats + {SpikeFloats} spike + {crossParamCount} cross + {brightParamCount} brightness floats");
+                throw new InvalidDataException($"{source}: {bytes.Length} bytes, the layout says {levels} levels of {paramCount} floats + {SpikeFloats} spike + {crossParamCount} cross + {brightParamCount} brightness + {lineParamCount} line floats");
             var weights = new float[FloatCount];
             Buffer.BlockCopy(bytes, 0, weights, 0, bytes.Length);
             return weights;
@@ -73,6 +77,11 @@ namespace NeuralGlare
         // Optional: the ray-stack path (efficiency step 1c); without them the per-ray passes run.
         public ComputeShader streakToStack, spikeCompositeStack;
         public bool HasRayStack => streakToStack != null && spikeCompositeStack != null;
+        // Optional: the splats (decision log 2026-12-04, engine build); without them the streak draws every ray.
+        public ComputeShader splatDetect, splatSetup, splatRays, spikeCompositeStackSplat;
+        public Shader splatLine;
+        public bool HasSplat => splatDetect != null && splatSetup != null && splatRays != null
+                                && spikeCompositeStackSplat != null && splatLine != null;
         public bool Complete => prefilter != null && blurH != null && blurV != null && upsample != null
                                 && streak != null && streakAccumulate != null && rayCrossAccumulate != null
                                 && rayBrightAccumulate != null && spikeComposite != null
@@ -87,7 +96,11 @@ namespace NeuralGlare
         public static readonly ProfilingSampler Levels = new("NeuralGlare.Levels");
         public static readonly ProfilingSampler Rays = new("NeuralGlare.Rays");
         public static readonly ProfilingSampler Composite = new("NeuralGlare.Composite");
+        public static readonly ProfilingSampler SplatPasses = new("NeuralGlare.Splat");  // detect + records + draws
         public static Vector2Int LastSize { get; private set; }    // the resolution last recorded
+        // Splat sources found in a recent frame (read back asynchronously, a frame or more late);
+        // can pass SplatCapacity, beyond which sources stay in the streak. -1 before the first read.
+        public static int LastSplatSources { get; private set; } = -1;
 
         static readonly int SourceId = Shader.PropertyToID("_Source"),
                             TargetId = Shader.PropertyToID("_Target"),
@@ -101,7 +114,26 @@ namespace NeuralGlare
                             SpikeEvenId = Shader.PropertyToID("_SpikeEven"),
                             SpikeOddId = Shader.PropertyToID("_SpikeOdd"),
                             RayStackId = Shader.PropertyToID("_RayStack"),
-                            RayStackOutId = Shader.PropertyToID("_RayStackOut");
+                            RayStackOutId = Shader.PropertyToID("_RayStackOut"),
+                            SplatEvenId = Shader.PropertyToID("_SplatEven"),
+                            SplatOddId = Shader.PropertyToID("_SplatOdd"),
+                            SplatCountId = Shader.PropertyToID("_SplatCount"),
+                            SplatSourcesId = Shader.PropertyToID("_SplatSources"),
+                            SplatArgsId = Shader.PropertyToID("_SplatArgs"),
+                            SplatRaysOutId = Shader.PropertyToID("_SplatRaysOut"),
+                            SplatCornersOutId = Shader.PropertyToID("_SplatCornersOut"),
+                            SplatRaysId = Shader.PropertyToID("_SplatRays"),
+                            SplatCornersId = Shader.PropertyToID("_SplatCorners"),
+                            SplatCapacityId = Shader.PropertyToID("_SplatCapacity"),
+                            FamilyId = Shader.PropertyToID("_Family"),
+                            SplatFamilyStrideId = Shader.PropertyToID("_SplatFamilyStride"),
+                            SplatTargetSizeId = Shader.PropertyToID("_SplatTargetSize");
+
+        // engine_glare.slang: SPLAT_RECORD float4s per (source, ray) record (glare.slang), 2 float4s
+        // of corners, 2 float4s per source; SplatSetup's 4 draw + 3 dispatch arguments
+        const int SplatRecordFloat4s = 3, SplatCornerFloat4s = 2, SplatSourceFloat4s = 2, SplatArgCount = 7;
+        const int SplatRaysArgsOffset = 4 * sizeof(uint);
+        static readonly uint[] Zero = { 0 };
 
         readonly GlareShaders shaders;
         readonly GlareLayout layout;
@@ -112,9 +144,19 @@ namespace NeuralGlare
         RenderTexture full, rayA, rayB, spikes;
         RenderTexture rayStack;                                          // RayStack only
         readonly RenderTexture[][] families = new RenderTexture[2][];    // [family][ping-pong copy]
+        RenderTexture splatResidual, splatEven, splatOdd;                // Splat only
+        readonly ComputeBuffer splatCount, splatSources, splatArgs, splatRays, splatCorners;
+        readonly Material splatMaterial;
+        readonly MaterialPropertyBlock splatProps;
 
-        // rayStack: use the ray-stack path where it applies (RayStack says whether it does).
-        public GlareChain(GlareShaders shaders, GlareLayout layout, float[] weights, bool rayStack = true)
+        // Sources the splat buffers hold by default: ~19 MB of records and corners at 14 rays.
+        public const int DefaultSplatCapacity = 16384;
+
+        // rayStack: use the ray-stack path where it applies (RayStack says whether it does). splat:
+        // the analytic ray splats where they apply (Splat says whether they do), for up to
+        // splatCapacity sources a frame.
+        public GlareChain(GlareShaders shaders, GlareLayout layout, float[] weights, bool rayStack = true,
+                          bool splat = true, int splatCapacity = DefaultSplatCapacity)
         {
             if (!shaders.Complete)
                 throw new ArgumentException("GlareShaders: a compute shader is missing");
@@ -130,7 +172,30 @@ namespace NeuralGlare
                        && layout.spikeSource == "input";
             parameters = new ComputeBuffer(weights.Length, sizeof(float));
             parameters.SetData(weights);
+
+            // The splats (decision log 2026-12-04, engine build): on top of the ray stack, with
+            // LineMLP in the weights. Their sums are blended in float32 (not pre-exposed: a splat
+            // sum holds up to a source's whole light).
+            Splat = splat && RayStack && layout.lineParamCount > 0 && shaders.HasSplat;
+            if (!Splat)
+                return;
+            if (splatCapacity <= 0)
+                throw new ArgumentException($"splatCapacity {splatCapacity}");
+            if (!SystemInfo.SupportsBlendingOnRenderTextureFormat(RenderTextureFormat.ARGBFloat))
+                throw new NotSupportedException("splats: ARGBFloat render targets can't blend on this GPU");
+            SplatCapacity = splatCapacity;
+            int records = splatCapacity * layout.rays;
+            splatCount = new ComputeBuffer(1, sizeof(uint));
+            splatSources = new ComputeBuffer(splatCapacity * SplatSourceFloat4s, 4 * sizeof(float));
+            splatArgs = new ComputeBuffer(SplatArgCount, sizeof(uint), ComputeBufferType.IndirectArguments);
+            splatRays = new ComputeBuffer(records * SplatRecordFloat4s, 4 * sizeof(float));
+            splatCorners = new ComputeBuffer(records * SplatCornerFloat4s, 4 * sizeof(float));
+            splatMaterial = CoreUtils.CreateEngineMaterial(shaders.splatLine);
+            splatProps = new MaterialPropertyBlock();
         }
+
+        public bool Splat { get; }                              // the splats run
+        public int SplatCapacity { get; }                       // 0 without them
 
         // Pre-exposure k of the rays (glare.slang streak; decision log 2026-11-24): the light is
         // scaled by k before the first streak pass stores it and by 1/k when a ray joins its family's
@@ -195,6 +260,12 @@ namespace NeuralGlare
                     families[1] = new[] { Target(raySize, "odd0"), Target(raySize, "odd1") };
                 }
                 spikes = Target(size, "spikes");
+                if (Splat)
+                {
+                    splatResidual = Target(size, "splatResidual");      // (1 - s) src: the streak's input
+                    splatEven = Target(size, "splatEven");
+                    splatOdd = Target(size, "splatOdd");
+                }
             }
         }
 
@@ -204,8 +275,19 @@ namespace NeuralGlare
             if (size.x < 0)
                 throw new InvalidOperationException("GlareChain: Resize before Record");
             LastSize = size;
+            using (new ProfilingScope(cmd, Total))
+                RecordPasses(cmd, source);
+            if (Splat)      // outside the timed scopes: the source count, for GlareTimer
+                cmd.RequestAsyncReadback(splatCount, r =>
+                {
+                    if (!r.hasError)
+                        LastSplatSources = (int)r.GetData<uint>()[0];
+                });
+        }
+
+        void RecordPasses(CommandBuffer cmd, RenderTargetIdentifier source)
+        {
             int n = mips.Length - 1;
-            using var total = new ProfilingScope(cmd, Total);
 
             // Downsample: mip 0 = prefilter, mip i = BlurV(BlurH(mip i-1)) at half the size
             using (new ProfilingScope(cmd, Pyramid))
@@ -240,9 +322,15 @@ namespace NeuralGlare
 
             if (!HasSpikes)
                 return;
+            RenderTargetIdentifier raySource = layout.spikeSource == "input" ? source : mips[0];
+            if (Splat)
+                using (new ProfilingScope(cmd, SplatPasses))
+                {
+                    RecordSplat(cmd, source);
+                    raySource = splatResidual;      // the streak draws the rest of the light
+                }
             using (new ProfilingScope(cmd, Rays))
             {
-                RenderTargetIdentifier raySource = layout.spikeSource == "input" ? source : mips[0];
                 if (RayStack)
                     RecordRayStack(cmd, raySource);
                 else
@@ -253,9 +341,14 @@ namespace NeuralGlare
             {
                 if (RayStack)
                 {
-                    ComputeShader stacked = shaders.spikeCompositeStack;
+                    ComputeShader stacked = Splat ? shaders.spikeCompositeStackSplat : shaders.spikeCompositeStack;
                     cmd.SetComputeBufferParam(stacked, 0, ParamsId, parameters);
                     cmd.SetComputeTextureParam(stacked, 0, RayStackId, rayStack);
+                    if (Splat)
+                    {
+                        cmd.SetComputeTextureParam(stacked, 0, SplatEvenId, splatEven);
+                        cmd.SetComputeTextureParam(stacked, 0, SplatOddId, splatOdd);
+                    }
                     cmd.SetComputeIntParam(stacked, ParamOffsetId, layout.levels * layout.paramCount);
                     cmd.SetComputeFloatParam(stacked, RayScaleId, RayScale(PreExposure, false, true));
                     Dispatch(cmd, stacked, full, spikes);
@@ -379,6 +472,55 @@ namespace NeuralGlare
             FamilyEven = FamilyOdd = null;
         }
 
+        // The splats (engine_glare.slang splat section): detect the sources and write the streak's
+        // input (1 - s) src into splatResidual, size the indirect arguments, build each (source,
+        // ray)'s record and quad, then draw each family's quads additively into its splat sum.
+        void RecordSplat(CommandBuffer cmd, RenderTargetIdentifier source)
+        {
+            int spike = layout.levels * layout.paramCount;      // SpikeMLP's start, as the composite
+            cmd.SetBufferData(splatCount, Zero);
+
+            ComputeShader detect = shaders.splatDetect;
+            cmd.SetComputeIntParam(detect, SplatCapacityId, SplatCapacity);
+            cmd.SetComputeBufferParam(detect, 0, SplatCountId, splatCount);
+            cmd.SetComputeBufferParam(detect, 0, SplatSourcesId, splatSources);
+            Dispatch(cmd, detect, source, splatResidual);
+
+            ComputeShader setup = shaders.splatSetup;
+            cmd.SetComputeIntParam(setup, SplatCapacityId, SplatCapacity);
+            cmd.SetComputeBufferParam(setup, 0, SplatCountId, splatCount);
+            cmd.SetComputeBufferParam(setup, 0, SplatArgsId, splatArgs);
+            cmd.DispatchCompute(setup, 0, 1, 1, 1);
+
+            ComputeShader rays = shaders.splatRays;
+            cmd.SetComputeIntParam(rays, SplatCapacityId, SplatCapacity);
+            cmd.SetComputeIntParam(rays, ParamOffsetId, spike);
+            cmd.SetComputeTextureParam(rays, 0, SourceId, source);
+            cmd.SetComputeBufferParam(rays, 0, ParamsId, parameters);
+            cmd.SetComputeBufferParam(rays, 0, SplatCountId, splatCount);
+            cmd.SetComputeBufferParam(rays, 0, SplatSourcesId, splatSources);
+            cmd.SetComputeBufferParam(rays, 0, SplatRaysOutId, splatRays);
+            cmd.SetComputeBufferParam(rays, 0, SplatCornersOutId, splatCorners);
+            cmd.DispatchCompute(rays, 0, splatArgs, SplatRaysArgsOffset);
+
+            splatProps.Clear();
+            splatProps.SetBuffer(ParamsId, parameters);
+            splatProps.SetBuffer(SplatRaysId, splatRays);
+            splatProps.SetBuffer(SplatCornersId, splatCorners);
+            splatProps.SetInteger(ParamOffsetId, spike);
+            splatProps.SetInteger(SplatFamilyStrideId, SplatCapacity * (layout.rays / 2));
+            splatProps.SetVector(SplatTargetSizeId, new Vector4(size.x, size.y, 1f / size.x, 1f / size.y));
+            RenderTexture[] targets = { splatEven, splatOdd };
+            for (int f = 0; f < 2; ++f)
+            {
+                cmd.SetRenderTarget(targets[f]);
+                cmd.ClearRenderTarget(false, true, Color.clear);
+                splatProps.SetInteger(FamilyId, f);     // the command buffer copies the block per draw
+                cmd.DrawProceduralIndirect(Matrix4x4.identity, splatMaterial, 0, MeshTopology.Triangles,
+                                           splatArgs, 0, splatProps);
+            }
+        }
+
         // A ray pass's scale (glare.slang streak): k if it reads the source, 1/k if it writes the
         // family sum, both if it does both. As train_points.py ray_scale().
         static float RayScale(float k, bool readsSource, bool writesFamily) =>
@@ -456,7 +598,8 @@ namespace NeuralGlare
             foreach (RenderTexture rt in blurred) Free(rt);
             foreach (RenderTexture rt in ups) Free(rt);
             Free(full); Free(rayA); Free(rayB); Free(spikes); Free(rayStack);
-            rayStack = null;
+            Free(splatResidual); Free(splatEven); Free(splatOdd);
+            rayStack = splatResidual = splatEven = splatOdd = null;
             foreach (RenderTexture[] pair in families)
                 if (pair != null)
                     foreach (RenderTexture rt in pair) Free(rt);
@@ -471,6 +614,12 @@ namespace NeuralGlare
         {
             ReleaseTargets();
             parameters.Release();
+            splatCount?.Release();
+            splatSources?.Release();
+            splatArgs?.Release();
+            splatRays?.Release();
+            splatCorners?.Release();
+            CoreUtils.Destroy(splatMaterial);
         }
     }
 }

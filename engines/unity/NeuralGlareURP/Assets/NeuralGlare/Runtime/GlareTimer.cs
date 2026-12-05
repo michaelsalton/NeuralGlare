@@ -19,7 +19,8 @@ namespace NeuralGlare
         [SerializeField] int windows = 5;
 
         static readonly ProfilingSampler[] Samplers =
-            { GlareChain.Total, GlareChain.Pyramid, GlareChain.Levels, GlareChain.Rays, GlareChain.Composite };
+            { GlareChain.Total, GlareChain.Pyramid, GlareChain.Levels, GlareChain.Rays, GlareChain.Composite,
+              GlareChain.SplatPasses };
 
         [Serializable] class MarkerResult
         {
@@ -35,6 +36,10 @@ namespace NeuralGlare
             public string weights;     // the weight file loaded (NeuralGlareFeature.WeightsSource)
             public bool developmentBuild;
             public bool rayStack;      // the ray-stack path ran (efficiency step 1c; NeuralGlareFeature.RayStackUsed)
+            public bool splat;         // the splats ran (NeuralGlareFeature.SplatUsed)
+            public int splatCapacity;  // sources they could take a frame
+            public int splatSources;   // sources found in a late frame of the run (-1: none read back)
+            public string input;       // the fixed input frame (-ngInput), or "" for the camera's
             public int screenWidth, screenHeight, glareWidth, glareHeight;
             public float warmupSeconds, windowSeconds;
             public MarkerResult[] markers;
@@ -95,7 +100,7 @@ namespace NeuralGlare
                     maxMs = medians.Max(),
                     frames = samples.Sum(win => win[m].Count),
                 };
-                if (markers[m].frames == 0)
+                if (markers[m].frames == 0 && (Samplers[m] != GlareChain.SplatPasses || NeuralGlareFeature.SplatUsed))
                     Debug.LogError($"GlareTimer: no GPU samples for {Samplers[m].name} (a Development Build? the feature enabled?)");
             }
             var result = new TimingResult
@@ -108,6 +113,10 @@ namespace NeuralGlare
                 weights = NeuralGlareFeature.WeightsSource,
                 developmentBuild = Debug.isDebugBuild,
                 rayStack = NeuralGlareFeature.RayStackUsed,
+                splat = NeuralGlareFeature.SplatUsed,
+                splatCapacity = NeuralGlareFeature.SplatCapacityUsed,
+                splatSources = NeuralGlareFeature.SplatUsed ? GlareChain.LastSplatSources : 0,
+                input = NeuralGlareFeature.InputSource ?? "",
                 screenWidth = Screen.width,
                 screenHeight = Screen.height,
                 glareWidth = GlareChain.LastSize.x,

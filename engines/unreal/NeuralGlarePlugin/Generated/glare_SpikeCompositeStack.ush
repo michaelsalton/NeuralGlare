@@ -393,76 +393,67 @@ float bright_logit_0(float2 v_1, StructuredBuffer<float > params_buf_10, int off
     return _S77[int(0)];
 }
 
-void softmax_rgb_0(float  z_1[int(9)], out float3  _S78[int(3)])
+float4 stacked_ray_0(int2 texel_6, int2 out_size_1, float2 v_2, Texture2DArray<float4 > rays_tex_0, StructuredBuffer<float > params_buf_11, int cross_0, int ray_4)
+{
+    ImageSlice_0 _S78;
+    _S78.slice_0 = ray_4;
+    float e_0 = exp(bright_logit_0(v_2, params_buf_11, cross_0 + int(59), ray_4));
+    return float4(e_0 * ray_cross_0(texel_6, out_size_1, _S78, rays_tex_0, params_buf_11, cross_0, ray_4), e_0);
+}
+
+void softmax_rgb_0(float  z_1[int(9)], out float3  _S79[int(3)])
 {
     float  zc_0[int(3)];
     zc_0[int(0)] = z_1[int(0)];
     zc_0[int(1)] = z_1[int(1)];
     zc_0[int(2)] = z_1[int(2)];
-    float  _S79[int(3)];
-    softmax_0(zc_0, _S79);
+    float  _S80[int(3)];
+    softmax_0(zc_0, _S80);
     float3  w_2[int(3)];
-    w_2[int(0)][int(0)] = _S79[int(0)];
-    w_2[int(1)][int(0)] = _S79[int(1)];
-    w_2[int(2)][int(0)] = _S79[int(2)];
+    w_2[int(0)][int(0)] = _S80[int(0)];
+    w_2[int(1)][int(0)] = _S80[int(1)];
+    w_2[int(2)][int(0)] = _S80[int(2)];
     float  zc_1[int(3)];
     zc_1[int(0)] = z_1[int(3)];
     zc_1[int(1)] = z_1[int(4)];
     zc_1[int(2)] = z_1[int(5)];
-    float  _S80[int(3)];
-    softmax_0(zc_1, _S80);
-    w_2[int(0)][int(1)] = _S80[int(0)];
-    w_2[int(1)][int(1)] = _S80[int(1)];
-    w_2[int(2)][int(1)] = _S80[int(2)];
+    float  _S81[int(3)];
+    softmax_0(zc_1, _S81);
+    w_2[int(0)][int(1)] = _S81[int(0)];
+    w_2[int(1)][int(1)] = _S81[int(1)];
+    w_2[int(2)][int(1)] = _S81[int(2)];
     float  zc_2[int(3)];
     zc_2[int(0)] = z_1[int(6)];
     zc_2[int(1)] = z_1[int(7)];
     zc_2[int(2)] = z_1[int(8)];
-    float  _S81[int(3)];
-    softmax_0(zc_2, _S81);
-    w_2[int(0)][int(2)] = _S81[int(0)];
-    w_2[int(1)][int(2)] = _S81[int(1)];
-    w_2[int(2)][int(2)] = _S81[int(2)];
-    _S78 = w_2;
+    float  _S82[int(3)];
+    softmax_0(zc_2, _S82);
+    w_2[int(0)][int(2)] = _S82[int(0)];
+    w_2[int(1)][int(2)] = _S82[int(1)];
+    w_2[int(2)][int(2)] = _S82[int(2)];
+    _S79 = w_2;
     return;
 }
 
-void spike_weights_0(float2 uv_1, StructuredBuffer<float > params_buf_11, int offset_11, out float3  _S82[int(3)])
+void spike_weights_0(float2 uv_1, StructuredBuffer<float > params_buf_12, int offset_11, out float3  _S83[int(3)])
 {
     float  x_11[int(2)] = { uv_1.x, uv_1.y };
-    float  _S83[int(9)];
-    MLP_eval_0(params_buf_11, offset_11, x_11, _S83);
-    float3  _S84[int(3)];
-    softmax_rgb_0(_S83, _S84);
-    _S82 = _S84;
+    float  _S84[int(9)];
+    MLP_eval_0(params_buf_12, offset_11, x_11, _S84);
+    float3  _S85[int(3)];
+    softmax_rgb_0(_S84, _S85);
+    _S83 = _S85;
     return;
 }
 
-float4 stacked_ray_0(int2 texel_6, int2 out_size_1, float2 v_2, Texture2DArray<float4 > rays_tex_0, StructuredBuffer<float > params_buf_12, int cross_0, int ray_4)
+void stack_families_0(int2 texel_7, int2 out_size_2, Texture2DArray<float4 > rays_tex_1, StructuredBuffer<float > params_buf_13, int offset_12, out float4  _S86[int(2)])
 {
-    ImageSlice_0 _S85;
-    _S85.slice_0 = ray_4;
-    float e_0 = exp(bright_logit_0(v_2, params_buf_12, cross_0 + int(59), ray_4));
-    return float4(e_0 * ray_cross_0(texel_6, out_size_1, _S85, rays_tex_0, params_buf_12, cross_0, ray_4), e_0);
-}
-
-float3 TextureImage_load_0(Texture2D<float4 > this_tex_3, int2 texel_7)
-{
-    return this_tex_3.Load(int3(texel_7, int(0))).xyz;
-}
-
-float3 spike_composite_stack_0(int2 texel_8, int2 out_size_2, Texture2D<float4 > base_tex_0, Texture2DArray<float4 > rays_tex_1, StructuredBuffer<float > params_buf_13, int offset_12, float scale_0)
-{
-    float2 uv_2 = texel_uv_0(texel_8, out_size_2);
-    float3  _S86[int(3)];
-    spike_weights_0(uv_2, params_buf_13, offset_12, _S86);
-    float3  _S87[int(3)] = _S86;
-    float2 _S88 = field_offset_0(uv_2, out_size_2);
-    int _S89 = offset_12 + int(201) + int(24);
-    float4 _S90 = (float4)0.0f;
+    float2 _S87 = field_offset_0(texel_uv_0(texel_7, out_size_2), out_size_2);
+    int _S88 = offset_12 + int(201) + int(24);
+    float4 _S89 = (float4)0.0f;
     int j_0 = int(0);
-    float4 even_0 = _S90;
-    float4 odd_0 = _S90;
+    float4 even_0 = _S89;
+    float4 odd_0 = _S89;
     for(;;)
     {
         if(j_0 < int(7))
@@ -472,14 +463,30 @@ float3 spike_composite_stack_0(int2 texel_8, int2 out_size_2, Texture2D<float4 >
         {
             break;
         }
-        int _S91 = int(2) * j_0;
-        float4 even_1 = even_0 + stacked_ray_0(texel_8, out_size_2, _S88, rays_tex_1, params_buf_13, _S89, _S91);
-        float4 odd_1 = odd_0 + stacked_ray_0(texel_8, out_size_2, _S88, rays_tex_1, params_buf_13, _S89, _S91 + int(1));
+        int _S90 = int(2) * j_0;
+        float4 even_1 = even_0 + stacked_ray_0(texel_7, out_size_2, _S87, rays_tex_1, params_buf_13, _S88, _S90);
+        float4 odd_1 = odd_0 + stacked_ray_0(texel_7, out_size_2, _S87, rays_tex_1, params_buf_13, _S88, _S90 + int(1));
         j_0 = j_0 + int(1);
         even_0 = even_1;
         odd_0 = odd_1;
     }
-    return _S87[int(0)] * TextureImage_load_0(base_tex_0, texel_8) + _S87[int(1)] * (scale_0 * even_0.xyz) / even_0.w + _S87[int(2)] * (scale_0 * odd_0.xyz) / odd_0.w;
+    _S86[int(0)] = even_0;
+    _S86[int(1)] = odd_0;
+    return;
+}
+
+float3 TextureImage_load_0(Texture2D<float4 > this_tex_3, int2 texel_8)
+{
+    return this_tex_3.Load(int3(texel_8, int(0))).xyz;
+}
+
+float3 spike_composite_stack_0(int2 texel_9, int2 out_size_3, Texture2D<float4 > base_tex_0, Texture2DArray<float4 > rays_tex_2, StructuredBuffer<float > params_buf_14, int offset_13, float scale_0)
+{
+    float3  _S91[int(3)];
+    spike_weights_0(texel_uv_0(texel_9, out_size_3), params_buf_14, offset_13, _S91);
+    float4  _S92[int(2)];
+    stack_families_0(texel_9, out_size_3, rays_tex_2, params_buf_14, offset_13, _S92);
+    return _S91[int(0)] * TextureImage_load_0(base_tex_0, texel_9) + _S91[int(1)] * (scale_0 * _S92[int(0)].xyz) / _S92[int(0)].w + _S91[int(2)] * (scale_0 * _S92[int(1)].xyz) / _S92[int(1)].w;
 }
 
 int2 target_size_0()
@@ -494,15 +501,15 @@ int2 target_size_0()
 void SpikeCompositeStack(uint3 id_0 : SV_DispatchThreadID)
 {
     int2 size_2 = target_size_0();
-    int2 _S92 = int2(id_0.xy);
-    if(any(_S92 >= size_2))
+    int2 _S93 = int2(id_0.xy);
+    if(any(_S93 >= size_2))
     {
         return;
     }
-    uint2 _S93 = uint2(_S92);
-    int _S94 = ((_ParamOffset));
-    float _S95 = ((_RayScale));
-    _Target[_S93] = float4(spike_composite_stack_0(_S92, size_2, _Source, _RayStack, _GlareParams, _S94, _S95), 1.0f);
+    uint2 _S94 = uint2(_S93);
+    int _S95 = ((_ParamOffset));
+    float _S96 = ((_RayScale));
+    _Target[_S94] = float4(spike_composite_stack_0(_S93, size_2, _Source, _RayStack, _GlareParams, _S95, _S96), 1.0f);
     return;
 }
 

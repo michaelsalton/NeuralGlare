@@ -194,14 +194,29 @@ def aperture_fine_psf(psf, fine, s):
     (r <= CORE_PX): the ring median of the pixel PSF, as aperture_d7. The median is taken per
     fine sample, so this is the best symmetric kernel in the absolute log loss only
     approximately."""
+    out = bin_fine(np.maximum(np.median(aperture_copies(fine), axis=0), 0), s)
+    core = rings(psf.shape[0]) <= 2 * CORE_PX
+    out[core] = round_median_psf(psf)[core]
+    return out
+
+
+def aperture_copies(fine):
+    """The PSF's 14 symmetry copies on its fine grid: itself and its 6 cubic rotations by 360/7,
+    and the same for its mirror about the horizontal axis."""
     copies = []
     for k in (fine, fine[::-1]):                     # mirror about the horizontal axis
         copies += [k] + [ndimage.rotate(k, 360 * j / BLADES, axes=(1, 0), reshape=False, order=3)
                          for j in range(1, BLADES)]
-    out = bin_fine(np.maximum(np.median(copies, axis=0), 0), s)
-    core = rings(psf.shape[0]) <= 2 * CORE_PX
-    out[core] = round_median_psf(psf)[core]
-    return out
+    return copies
+
+
+def aperture_mean_psf(psf, fine, s):
+    """The mean of the s-times oversampled PSF's 14 symmetry copies, summed back to pixels: the
+    projection onto 7-fold mirror-symmetric kernels, so exact - this is the asymmetric part and
+    the symmetric glow is kept (the per-sample median of aperture_fine drops ~43 % of it on axis;
+    decision log 2026-12-04). Clipped at 0 as aperture_fine (cubic rotation rings slightly
+    negative). No core replacement; psf (the pixel PSF) is unused, for FINE_ORACLES' signature."""
+    return bin_fine(np.maximum(np.mean(aperture_copies(fine), axis=0), 0), s)
 
 
 PIECES = ("core", "rays", "glow")

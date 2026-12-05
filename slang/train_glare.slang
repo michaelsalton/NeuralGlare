@@ -116,6 +116,39 @@ float3 upsample_chain_pass(int2 texel, int2 out_size, Tensor<float, 3> mip,
     return upsample(texel, out_size, m, l, p, offset);
 }
 
+// The full-resolution level with the factorised core (glare.slang upsample_core; decision log
+// 2026-12-05, factorised core row): as upsample_chain_pass, with CoreMLP's parameters in their own
+// buffer `core` (from 0), which carries the gradient.
+[Differentiable]
+float3 upsample_core_chain_pass(int2 texel, int2 out_size, Tensor<float, 3> mip,
+                                DiffTensor<float, 3> low, DiffTensor<float, 1> params, int offset,
+                                DiffTensor<float, 1> core)
+{
+    TensorImage m = { mip };
+    DiffTensorImage l = { low };
+    TensorParams p = { params };
+    TensorParams q = { core };
+    return upsample_core(texel, out_size, m, l, p, offset, q, 0);
+}
+
+// One channel's weight of one tap with the factorised core, at screen positions uv of a frame of
+// this size: the level's network in `level` (no gradient), CoreMLP's in `core` (gradient).
+[Differentiable]
+float core_tap_weight(float2 uv, int2 size, Tensor<float, 1> level, DiffTensor<float, 1> core,
+                      int channel, int tap)
+{
+    FixedParams p = { level };
+    TensorParams q = { core };
+    float3 w[TAPS] = weights_core(uv, size, p, 0, q, 0);
+    return w[tap][channel];
+}
+
+// CoreMLP's (inputs, hidden, outputs, PARAM_COUNT).
+int4 core_mlp_sizes()
+{
+    return int4(CoreMLP.IN_SIZE, CoreMLP.HIDDEN_SIZE, CoreMLP.OUT_SIZE, CoreMLP.PARAM_COUNT);
+}
+
 // LevelMLP's (inputs, hidden, outputs, PARAM_COUNT): how Python sizes and offsets the shared
 // parameter buffer, so glare.slang stays the one source of truth for the network shape.
 int4 level_mlp_sizes()
@@ -136,7 +169,9 @@ float4 filter_weights(float2 uv, int2 size, DiffTensor<float, 1> params, int cha
 }
 
 // One channel's weight of any tap, in upsample()'s order: 4 the own-mip tent (decision log
-// 2026-11-13), 5 the own-mip 5x5 binomial (2026-11-16).
+// 2026-11-13), 5 the own-mip 5x5 binomial (2026-11-16). Differentiable, for the core width
+// oracle's fit of the full-resolution level to target tap weights (decision log 2026-12-05).
+[Differentiable]
 float tap_weight(float2 uv, DiffTensor<float, 1> params, int channel, int tap)
 {
     TensorParams p = { params };
@@ -299,4 +334,308 @@ float ray_gain(float2 v, DiffTensor<float, 1> params, int offset, int ray)
 int4 bright_mlp_sizes()
 {
     return int4(BrightMLP.IN_SIZE, BrightMLP.HIDDEN_SIZE, BrightMLP.OUT_SIZE, BrightMLP.PARAM_COUNT);
+}
+
+// ------------------------------------------------------------------- analytic ray splats
+// (glare.slang splat_line, decision log 2026-11-30.) Training evaluates splat_line elementwise,
+// one thread per (source, pixel offset) of one ray with its own copy of the line's parameters,
+// and torch places the values in the frame (train_splat.py): a gather over sources per texel
+// needs a loop whose reverse mode serialises on the shared parameters (160 s for one source).
+// The engines draw the same splat_line as quads.
+
+// Parameters read without gradient: the streak's profile logits, which the splat only reads.
+struct FixedParams : IParams
+{
+    Tensor<float, 1> tensor;
+
+    [Differentiable]
+    float get(int index) { return no_diff tensor.load(index); }
+}
+
+// LineMLP's (inputs, hidden, outputs, PARAM_COUNT): after BrightMLP,
+// [levels x LevelMLP][SpikeMLP][profile logits][RayMLP][BrightMLP][LineMLP].
+int4 line_mlp_sizes()
+{
+    return int4(LineMLP.IN_SIZE, LineMLP.HIDDEN_SIZE, LineMLP.OUT_SIZE, LineMLP.PARAM_COUNT);
+}
+
+// The splat's extent, so Python sizes a source's window from glare.slang: (SPLAT_REACH, the
+// half-width cut rounded up).
+int2 splat_sizes()
+{
+    return int2(SPLAT_REACH, int(ceil(SPLAT_HALF_WIDTH)));
+}
+
+// s(p) of every texel of an (H, W, 3) frame (glare.slang splat_weight).
+float splat_weight_pass(int2 texel, Tensor<float, 3> src)
+{
+    TensorImage img = { src };
+    return splat_weight(texel, img);
+}
+
+// The field vector (glare.slang field_offset) at a pixel position given as floats (x, y): a
+// source's, for the networks evaluated once per source.
+float2 source_field(float2 pixel, int2 size)
+{
+    return field_offset((pixel + 0.5) / float2(size), size);
+}
+
+// LineMLP's (a, b, a', b') for ray `ray` at field vectors v. offset: LineMLP's start.
+[Differentiable]
+float4 line_params_pass(float2 v, DiffTensor<float, 1> params, int offset, int ray)
+{
+    TensorParams p = { params };
+    float lp[4] = line_params(v, p, offset, ray);
+    return float4(lp[0], lp[1], lp[2], lp[3]);
+}
+
+// Ray `ray`'s share of a source's light at pixel offset off = q - p (glare.slang splat_line), for
+// line parameters lp. Elementwise: off and lp are tensors of the same shape (lp one copy per
+// element, so every gradient lands in its own slot). profile: where the profile logits start in
+// params, which take no gradient.
+[Differentiable]
+float splat_line_pass(float2 off, int ray, float4 lp, Tensor<float, 1> params, int profile)
+{
+    FixedParams p = { params };
+    float l[4] = { lp.x, lp.y, lp.z, lp.w };
+    return splat_line(off, ray, l, p, profile);
+}
+
+// splat_line_pass with the along-ray weights from a table (glare.slang splat_line_table; the
+// along-ray profile oracle, decision log 2026-12-04): table holds SPLAT_REACH values per family.
+[Differentiable]
+float splat_line_table_pass(float2 off, int ray, float4 lp, Tensor<float, 1> table)
+{
+    FixedParams t = { table };
+    float l[4] = { lp.x, lp.y, lp.z, lp.w };
+    return splat_line_table(off, ray, l, t, 0);
+}
+
+// The splat's smooth along-ray curve (glare.slang along_weight_curve; decision log 2026-12-04):
+// W(d) of family `family`, from the streak's profile logits in params (no gradient) at `profile`
+// and the curve's (b, g) per family in curve (gradient).
+[Differentiable]
+float along_curve_pass(int family, int d, Tensor<float, 1> params, int profile,
+                       DiffTensor<float, 1> curve)
+{
+    FixedParams p = { params };
+    TensorParams c = { curve };
+    return along_weight_curve(p, profile, c, 0, family, d);
+}
+
+// splat_d0: the along-ray table index below each offset, so torch gathers w0 = W(d0), w1 = W(d0 + 1).
+int splat_d0_pass(float2 off, int ray)
+{
+    return splat_d0(off, ray);
+}
+
+// A line with per-element along-ray weights (glare.slang splat_line_w). ow = (off.x, off.y, w0, w1)
+// in one tensor: with off, w0 and w1 apart the backward pass's tensor arguments took 328 bytes of
+// push constants, over Vulkan's 256, and the run hung (decision log 2026-12-04, smooth curve row).
+// off gets no gradient (splat_line_w's off is no_diff).
+[Differentiable]
+float splat_line_w_pass(float4 ow, int ray, float4 lp)
+{
+    float l[4] = { lp.x, lp.y, lp.z, lp.w };
+    return splat_line_w(ow.xy, ray, l, ow.z, ow.w);
+}
+
+// The engines' splat passes (glare.slang splat_ray_record / splat_ray_corners / splat_ray_value;
+// engine_glare.slang SplatRays and SplatLine), for the tests that tie them to the training path.
+// offset: SpikeMLP's start in params. Row `row` of the record of ray `ray` of a source at texel p.
+float4 splat_record_pass(int2 p, float3 light, int2 size, Tensor<float, 1> params, int offset,
+                         int ray, int row)
+{
+    FixedParams fp = { params };
+    float4 r[SPLAT_RECORD] = splat_ray_record(p, light, size, fp, offset, ray);
+    return r[row];
+}
+
+// Corners 2 * pair and 2 * pair + 1 of the quad of ray `ray` of a source at texel p.
+float4 splat_corners_pass(int2 p, int ray, int pair)
+{
+    float2 q[4] = splat_ray_corners(p, ray);
+    return float4(q[2 * pair], q[2 * pair + 1]);
+}
+
+// A record's light at pixel q (r0..r2: its rows).
+float3 splat_value_pass(int2 q, float4 r0, float4 r1, float4 r2, Tensor<float, 1> params, int offset)
+{
+    FixedParams fp = { params };
+    float4 r[SPLAT_RECORD] = { r0, r1, r2 };
+    return splat_ray_value(q, r, fp, offset);
+}
+
+// The final frame from the ray stack plus the splat families (glare.slang
+// spike_composite_stack_splat). As spike_stack_pass otherwise.
+[Differentiable]
+float3 spike_stack_splat_pass(int2 texel, int2 out_size, DiffTensor<float, 3> base,
+                              DiffTensor<float, 4> rays, DiffTensor<float, 3> splat_even,
+                              DiffTensor<float, 3> splat_odd, DiffTensor<float, 1> params,
+                              int offset, float scale)
+{
+    DiffTensorImage b = { base };
+    DiffTensorStack r = { rays };
+    DiffTensorImage e = { splat_even };
+    DiffTensorImage o = { splat_odd };
+    TensorParams p = { params };
+    return spike_composite_stack_splat(texel, out_size, b, r, e, o, p, offset, scale);
+}
+
+// ------------------------------------------------------------------------- radial glow
+// (glare.slang glow section, decision log 2026-12-04.) Training precomputes the frozen model's
+// parts once per frame (the full-resolution level's output and the two ray families from the
+// stack, stack_family_pass) and the glow's chain, so a step runs only glow_gather_pass and
+// glow_composite_pass. spike_stack_glow_pass is the engines' one-pass form, for the tests.
+
+// (GLOW_LEVELS, GLOW_TAPS, GLOW_PROFILE_COUNT, GLOW_MIX) and GlowMLP's (inputs, hidden, outputs,
+// PARAM_COUNT): the glow's own buffer is [GlowMLP][profile logits], appended to ray_bright's in the
+// weights file.
+int4 glow_sizes()
+{
+    return int4(GLOW_LEVELS, GLOW_TAPS, GLOW_PROFILE_COUNT, GLOW_MIX);
+}
+
+int4 glow_mlp_sizes()
+{
+    return int4(GlowMLP.IN_SIZE, GlowMLP.HIDDEN_SIZE, GlowMLP.OUT_SIZE, GlowMLP.PARAM_COUNT);
+}
+
+// One chain step: glow_down_h (scale: pre-exposure k from the input, 1 after), then glow_down_v.
+float3 glow_down_h_pass(int2 texel, Tensor<float, 3> src, float scale)
+{
+    TensorImage img = { src };
+    return glow_down_h(texel, img, scale);
+}
+
+float3 glow_down_v_pass(int2 texel, Tensor<float, 3> src)
+{
+    TensorImage img = { src };
+    return glow_down_v(texel, img);
+}
+
+// The chain's levels 1..GLOW_LEVELS as tensors.
+struct TensorGlowChain : IGlowChain
+{
+    Tensor<float, 3> l1;
+    Tensor<float, 3> l2;
+    Tensor<float, 3> l3;
+    Tensor<float, 3> l4;
+    Tensor<float, 3> l5;
+    Tensor<float, 3> l6;
+    int2 full;
+
+    int2 full_size() { return full; }
+    float3 read(int level, float2 p)
+    {
+        switch (level)
+        {
+        case 1: { TensorImage i = { l1 }; return bilinear_zero_from_loads(i, p); }
+        case 2: { TensorImage i = { l2 }; return bilinear_zero_from_loads(i, p); }
+        case 3: { TensorImage i = { l3 }; return bilinear_zero_from_loads(i, p); }
+        case 4: { TensorImage i = { l4 }; return bilinear_zero_from_loads(i, p); }
+        case 5: { TensorImage i = { l5 }; return bilinear_zero_from_loads(i, p); }
+        default: { TensorImage i = { l6 }; return bilinear_zero_from_loads(i, p); }
+        }
+    }
+}
+
+// The glow at level-1 texels (glare.slang glow_gather). params: the glow's buffer; offset:
+// GlowMLP's start in it.
+[Differentiable]
+float3 glow_gather_pass(int2 texel, Tensor<float, 3> l1, Tensor<float, 3> l2, Tensor<float, 3> l3,
+                        Tensor<float, 3> l4, Tensor<float, 3> l5, Tensor<float, 3> l6, int2 full,
+                        DiffTensor<float, 1> params, int offset)
+{
+    TensorGlowChain chain = { l1, l2, l3, l4, l5, l6, full };
+    TensorParams p = { params };
+    return glow_gather(texel, chain, p, offset);
+}
+
+// One family's (sum e^{z_k} S'_k, Z) from the ray stack (glare.slang stack_families): 0 even, 1 odd.
+float4 stack_family_pass(int2 texel, int2 out_size, DiffTensor<float, 4> rays,
+                         DiffTensor<float, 1> params, int offset, int family)
+{
+    DiffTensorStack r = { rays };
+    TensorParams p = { params };
+    float4 f[2] = stack_families(texel, out_size, r, p, offset);
+    return f[family];
+}
+
+float4 load4(Tensor<float, 3> t, int2 texel)
+{
+    return float4(t.load(texel.y, texel.x, 0), t.load(texel.y, texel.x, 1),
+                  t.load(texel.y, texel.x, 2), t.load(texel.y, texel.x, 3));
+}
+
+// The final frame from its precomputed parts (glare.slang glow_composite): base (H, W, 3), even and
+// odd (H, W, 4) from stack_family_pass, the glow (level-1 size). params: the frozen model's buffer
+// (no gradient), offset: SpikeMLP's start; glow_params: the glow's buffer.
+[Differentiable]
+float3 glow_composite_pass(int2 texel, int2 out_size, Tensor<float, 3> base, Tensor<float, 3> even,
+                           Tensor<float, 3> odd, DiffTensor<float, 3> glow,
+                           Tensor<float, 1> params, int offset, DiffTensor<float, 1> glow_params,
+                           int glow_offset, float scale)
+{
+    TensorImage b = { base };
+    DiffTensorImage g = { glow };
+    FixedParams p = { params };
+    TensorParams q = { glow_params };
+    return glow_composite(texel, out_size, no_diff b.load(texel), no_diff load4(even, texel),
+                          no_diff load4(odd, texel), g, p, offset, q, glow_offset, scale);
+}
+
+// glow_composite_pass plus the splat family sums (glare.slang glow_composite_splat; decision log
+// 2026-12-05, glow on the splat model row): splat_even / splat_odd (H, W, 3), frozen.
+[Differentiable]
+float3 glow_composite_splat_pass(int2 texel, int2 out_size, Tensor<float, 3> base,
+                                 Tensor<float, 3> even, Tensor<float, 3> odd,
+                                 DiffTensor<float, 3> glow, Tensor<float, 3> splat_even,
+                                 Tensor<float, 3> splat_odd, Tensor<float, 1> params, int offset,
+                                 DiffTensor<float, 1> glow_params, int glow_offset, float scale)
+{
+    TensorImage b = { base };
+    TensorImage se = { splat_even };
+    TensorImage so = { splat_odd };
+    DiffTensorImage g = { glow };
+    FixedParams p = { params };
+    TensorParams q = { glow_params };
+    return glow_composite_splat(texel, out_size, no_diff b.load(texel), no_diff load4(even, texel),
+                                no_diff load4(odd, texel), g, no_diff se.load(texel),
+                                no_diff so.load(texel), p, offset, q, glow_offset, scale);
+}
+
+// The one-pass composite (glare.slang spike_composite_stack_glow), as an engine runs it.
+[Differentiable]
+float3 spike_stack_glow_pass(int2 texel, int2 out_size, DiffTensor<float, 3> base,
+                             DiffTensor<float, 4> rays, DiffTensor<float, 3> glow,
+                             DiffTensor<float, 1> params, int offset,
+                             DiffTensor<float, 1> glow_params, int glow_offset, float scale)
+{
+    DiffTensorImage b = { base };
+    DiffTensorStack r = { rays };
+    DiffTensorImage g = { glow };
+    TensorParams p = { params };
+    TensorParams q = { glow_params };
+    return spike_composite_stack_glow(texel, out_size, b, r, g, p, offset, q, glow_offset, scale);
+}
+
+// (theta in degrees, b_out) at field heights H (glare.slang glow_shape).
+[Differentiable]
+float2 glow_shape_pass(float H, DiffTensor<float, 1> params, int offset)
+{
+    TensorParams p = { params };
+    return glow_shape(H, p, offset);
+}
+
+// One channel's composite weights (pyramid, even, odd, glow) at screen positions uv with field
+// height H (glare.slang glow_mix_weights): the pre-fit regresses the glow's share through it.
+[Differentiable]
+float4 glow_mix_pass(float2 uv, float H, Tensor<float, 1> params, int offset,
+                     DiffTensor<float, 1> glow_params, int glow_offset, int channel)
+{
+    FixedParams p = { params };
+    TensorParams q = { glow_params };
+    float3 w[GLOW_MIX] = glow_mix_weights(uv, H, p, offset, q, glow_offset);
+    return float4(w[0][channel], w[1][channel], w[2][channel], w[3][channel]);
 }

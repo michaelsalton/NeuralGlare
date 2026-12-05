@@ -1,0 +1,339 @@
+"""Analytic ray splats (slang/glare.slang splat section, decision log 2026-11-30) via
+train_glare.slang: a line carries its streak ray's light (to ~1 %: pixels sample it at their
+centres along the ray), sits at mu(d) with width sigma(d) across, the selection weight picks lone
+bright pixels only, and the line's gradient matches finite differences.
+
+As in test_spikes.py, every splat_line_pass call passes line parameters that require grad
+(slangpy 0.43.1 decides from an entry point's first call whether it is differentiable).
+"""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+import slangpy as spy
+import torch
+
+SLANG_DIR = Path(__file__).parents[1] / "slang"
+B = 66                                  # window half-size around the source (>= what a line reaches)
+LP = (0.3, 0.2, float(np.log(0.4)), 0.1)   # a, b, a', b': off-centre, tilted, widening
+
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA torch")
+
+
+@pytest.fixture(scope="module")
+def module():
+    spy.set_allow_torch_fallback(True)
+    device = spy.create_torch_device(type=spy.DeviceType.vulkan, include_paths=[SLANG_DIR])
+    return spy.Module.load_from_file(device, "train_glare.slang")
+
+
+def window():
+    o = torch.arange(-B, B + 1, device="cuda")
+    dy, dx = torch.meshgrid(o, o, indexing="ij")
+    return torch.stack([dx, dy], -1).float().contiguous()
+
+
+def profile(seed=0):
+    """Random streak profile logits (both families, every pass): the splat must follow any profile."""
+    return torch.tensor(np.random.default_rng(seed).normal(size=24), dtype=torch.float32, device="cuda")
+
+
+def line(module, ray, lp=LP, logits=None):
+    off = window()
+    t = torch.tensor(lp, dtype=torch.float32, device="cuda").expand(*off.shape[:2], 4).contiguous()
+    t.requires_grad_(True)
+    v = module.splat_line_pass(off=off, ray=ray, lp=t, params=profile() if logits is None else logits,
+                               profile=0)
+    return v, t, off
+
+
+def streak_weights(logits, family):
+    """The streak's light at integer distance d: one softmax weight per base-4 digit (glare.slang)."""
+    z = logits.cpu().numpy().reshape(2, 3, 4)[family]
+    c = np.exp(z - z.max(1, keepdims=True))
+    c /= c.sum(1, keepdims=True)
+    return np.array([c[0][d % 4] * c[1][(d // 4) % 4] * c[2][d // 16] for d in range(64)])
+
+
+@needs_cuda
+def test_sizes(module):
+    v = module.line_mlp_sizes()
+    assert (int(v.x), int(v.z)) == (3, 4)
+    s = module.splat_sizes()
+    assert int(s.x) == 64 and B ** 2 >= int(s.x) ** 2 + int(s.y) ** 2   # the window holds a line
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [0, 1, 4, 9])
+def test_line_carries_its_streak_rays_light(module, ray):
+    v, _, _ = line(module, ray)
+    assert v.sum().item() == pytest.approx(1.0, abs=0.01)   # the streak's weights sum to 1
+
+
+@needs_cuda
+def test_light_per_distance_is_the_streaks(module):
+    """Summed across the ray, the light between d - 1/2 and d + 1/2 is the streak's weight at d
+    (the linear join keeps each integer sample's share), for an axis-aligned ray."""
+    logits = profile(3)
+    v, _, off = line(module, 0, logits=logits)
+    v, off = v.detach().cpu().numpy(), off.cpu().numpy()
+    per_d = np.array([v[off[..., 0] == d].sum() for d in range(64)])
+    want = streak_weights(logits, 0)
+    assert np.allclose(per_d[1:63], want[1:63], rtol=0.02, atol=1e-6)
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [0, 3, 8])
+def test_table_line_with_the_streaks_weights_is_the_line(module, ray):
+    """splat_line_table with a table of the streak's own W_f (both families) draws splat_line's
+    line (the along-ray profile oracle's control, decision log 2026-12-04)."""
+    logits = profile(5)
+    want, _, off = line(module, ray, logits=logits)
+    table = torch.tensor(np.concatenate([streak_weights(logits, 0), streak_weights(logits, 1)]),
+                         dtype=torch.float32, device="cuda")
+    lp = torch.tensor(LP, dtype=torch.float32, device="cuda").expand(*off.shape[:2], 4).contiguous()
+    got = module.splat_line_table_pass(off=off, ray=ray, lp=lp.requires_grad_(True), table=table)
+    assert np.allclose(got.detach().cpu().numpy(), want.detach().cpu().numpy(), rtol=1e-5, atol=1e-9)
+
+
+CURVE = (-0.84, -0.27, 0.14, -0.38)     # (b, g) even, odd: about the lens fit (S2, 2026-12-04)
+
+
+def curve_table(module, logits, curve):
+    fam, d = torch.meshgrid(torch.arange(2, device="cuda", dtype=torch.int32),
+                            torch.arange(64, device="cuda", dtype=torch.int32), indexing="ij")
+    return module.along_curve_pass(family=fam.contiguous(), d=d.contiguous(), params=logits,
+                                   profile=0, curve=curve)
+
+
+@needs_cuda
+def test_curve_is_the_streaks_near_part_and_a_scaled_smooth_far_part(module):
+    logits = profile(7)
+    curve = torch.tensor(CURVE, dtype=torch.float32, device="cuda").requires_grad_(True)
+    got = curve_table(module, logits, curve).detach().cpu().numpy()
+    for f in (0, 1):
+        w = streak_weights(logits, f)
+        d = np.arange(9, 64)
+        s = np.exp(CURVE[2 * f] * np.log(d) + CURVE[2 * f + 1] * np.log(d) ** 2)
+        want = np.concatenate([w[:9], s * w[9:].sum() / s.sum()])
+        assert np.allclose(got[f], want, rtol=1e-5)
+        assert got[f].sum() == pytest.approx(w.sum(), rel=1e-5)          # each ray keeps its light
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [1, 6])
+def test_gathered_line_is_the_table_line(module, ray):
+    """splat_line_w with w0, w1 gathered per element at splat_d0 (train_splat.py curve path) draws
+    splat_line_table's line for the same table."""
+    logits = profile(7)
+    curve = torch.tensor(CURVE, dtype=torch.float32, device="cuda").requires_grad_(True)
+    table = curve_table(module, logits, curve).detach()
+    off = window()
+    lp = torch.tensor(LP, dtype=torch.float32, device="cuda").expand(*off.shape[:2], 4).contiguous()
+    want = module.splat_line_table_pass(off=off, ray=ray, lp=lp.clone().requires_grad_(True),
+                                        table=table.reshape(-1).contiguous())
+    pad = torch.nn.functional.pad(table, (1, 1))[ray % 2]              # index 0: d = -1, 65: d = 64
+    d0 = module.splat_d0_pass(off=off, ray=ray).long()
+    w = torch.stack([pad[(d0 + k).clamp(0, 65)] for k in (1, 2)], -1)
+    ow = torch.cat([off, w], -1).contiguous().requires_grad_(True)
+    got = module.splat_line_w_pass(ow=ow, ray=ray, lp=lp.clone().requires_grad_(True))
+    assert np.allclose(got.detach().cpu().numpy(), want.detach().cpu().numpy(), rtol=1e-6, atol=1e-12)
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [0, 3])
+def test_line_w_gradient_matches_finite_difference(module, ray):
+    """splat_line_w_pass's backward (the pass whose arguments overflowed Vulkan's push constants):
+    d/dw0, d/dw1 and d/dlp against central differences, on a window around the source."""
+    off = window()
+    # LP's mu = a + b d / 16 is exactly 0.5 at d = 16, where an erf_as argument is exactly 0 and
+    # autodiff's abs'(0) = sign(0) = 0 drops erf's slope there (measure zero for trained weights):
+    # nudged off that coincidence
+    lp = torch.tensor((0.31, 0.17) + LP[2:], dtype=torch.float32, device="cuda")
+    lp = lp.expand(*off.shape[:2], 4).contiguous()
+    w = torch.rand(*off.shape[:2], 2, device="cuda", generator=torch.Generator("cuda").manual_seed(0))
+    weight = torch.linspace(0.5, 1.5, off.shape[0] * off.shape[1], device="cuda").reshape(off.shape[:2])
+
+    def f(ow, lp):
+        return (module.splat_line_w_pass(ow=ow, ray=ray, lp=lp) * weight).sum()
+
+    ow = torch.cat([off, w], -1).contiguous().requires_grad_(True)
+    lpg = lp.clone().requires_grad_(True)
+    f(ow, lpg).backward()
+    assert torch.all(ow.grad[..., :2] == 0), "off got a gradient"
+    h = 1e-3
+    with torch.no_grad():
+        for c in (2, 3):
+            e = torch.zeros_like(ow)
+            e[..., c] = h
+            fd = (f(ow + e, lp) - f(ow - e, lp)) / (2 * h)
+            assert np.isclose(ow.grad[..., c].sum().item(), fd.item(), rtol=2e-2, atol=1e-6)
+        for c in range(4):
+            e = torch.zeros_like(lp)
+            e[..., c] = h
+            fd = (f(ow.detach(), lp + e) - f(ow.detach(), lp - e)) / (2 * h)
+            assert np.isclose(lpg.grad[..., c].sum().item(), fd.item(), rtol=2e-2, atol=1e-6)
+
+
+@needs_cuda
+def test_line_gradient_on_a_pixel_edge(module):
+    """With LP, mu = a + b d / 16 is exactly 0.5 at d = 16, so on ray 0 the pixels (16, 0) and
+    (16, 1) put an erf_as argument at exactly 0: its hand-written derivative keeps erf's slope
+    there (autodiff through abs gave 0, and d/da was off by 0.5 at those pixels)."""
+    off = window()
+    lp = torch.tensor(LP, dtype=torch.float32, device="cuda").expand(*off.shape[:2], 4).contiguous()
+    ow = torch.cat([off, torch.full((*off.shape[:2], 2), 0.5, device="cuda")], -1).contiguous()
+    lpg = lp.clone().requires_grad_(True)
+    module.splat_line_w_pass(ow=ow, ray=0, lp=lpg).sum().backward()
+    h = 1e-3
+    e = torch.zeros_like(lp)
+    e[..., 0] = h
+    with torch.no_grad():
+        fd = (module.splat_line_w_pass(ow=ow, ray=0, lp=lp + e)
+              - module.splat_line_w_pass(ow=ow, ray=0, lp=lp - e)) / (2 * h)
+    i, j = B, B + 16
+    for di in (0, 1):
+        assert abs(lpg.grad[i + di, j, 0].item() - fd[i + di, j].item()) < 1e-3
+    assert (lpg.grad[..., 0] - fd).abs().max().item() < 1e-3
+
+
+@needs_cuda
+def test_curve_gradient_matches_finite_difference(module):
+    logits, h = profile(7), 1e-3
+    weight = torch.linspace(0.5, 1.5, 128, device="cuda").reshape(2, 64)
+    curve = torch.tensor(CURVE, dtype=torch.float32, device="cuda").requires_grad_(True)
+    (curve_table(module, logits, curve) * weight).sum().backward()
+    for i in range(4):
+        f = []
+        for s in (-h, h):
+            c = torch.tensor(CURVE, dtype=torch.float32, device="cuda")
+            c[i] += s
+            with torch.no_grad():
+                f.append((curve_table(module, logits, c.requires_grad_(True)) * weight).sum().item())
+        assert curve.grad[i].item() == pytest.approx((f[1] - f[0]) / (2 * h), rel=0.02, abs=1e-5)
+
+
+@needs_cuda
+def test_line_sits_at_mu_with_width_sigma(module):
+    a, b, ap, bp = LP
+    v, _, off = line(module, 1)
+    v, off = v.detach().cpu().numpy(), off.cpu().numpy()
+    e = np.array([np.cos(2 * np.pi / 14), np.sin(2 * np.pi / 14)])
+    d = off @ e
+    c = off @ np.array([-e[1], e[0]])
+    sel = (d >= 12) & (d < 52)
+    w, r = v[sel], c[sel] - (a + b * d[sel] / 16)
+    assert np.sum(w * r) / w.sum() == pytest.approx(0.0, abs=0.01)
+    sigma2 = np.exp(ap + bp * np.log(d[sel] / 16)) ** 2 + 1 / 12        # plus the pixel's box
+    assert np.sqrt(np.sum(w * r ** 2) / w.sum()) == pytest.approx(
+        np.sqrt(np.sum(w * sigma2) / w.sum()), rel=0.02)
+
+
+@needs_cuda
+def test_splat_weight_picks_lone_bright_pixels(module):
+    img = torch.zeros(40, 60, 3, device="cuda")
+    img[10, 10] = 1e4                    # lone, bright: s = 1
+    img[30, 10] = 10.0                   # lone, dim: s = 0
+    img[18:25, 38:45] = 1e4              # a 7 x 7 disc: its interior isn't compact
+    s = module.splat_weight_pass(texel=spy.grid((40, 60)), src=img).cpu().numpy()
+    assert s[10, 10] == pytest.approx(1.0)
+    assert s[30, 10] == 0.0
+    assert s[19:24, 39:44].max() == 0.0          # interior: 1/9 of its 3x3
+    assert s[18:25, 38:45].max() < 1.0           # a corner holds 1/4 of its 3x3: partial at most
+
+
+@needs_cuda
+def test_line_gradient_matches_finite_difference(module):
+    ray, h = 3, 1e-3
+    v, t, _ = line(module, ray)
+    weight = torch.linspace(0.5, 1.5, v.numel(), device="cuda").reshape(v.shape)   # a generic loss
+    (v * weight).sum().backward()
+    analytic = t.grad.sum((0, 1)).cpu().numpy()
+    for i in range(4):
+        lo, hi = list(LP), list(LP)
+        lo[i] -= h
+        hi[i] += h
+        with torch.no_grad():
+            f = [(line(module, ray, tuple(p))[0] * weight).sum().item() for p in (lo, hi)]
+        assert analytic[i] == pytest.approx((f[1] - f[0]) / (2 * h), rel=0.02, abs=1e-4)
+
+
+# --------------------------------------------------- the engines' passes (engine build, 2026-12-04)
+SIZE = (1920, 1080)
+SOURCES = [(0, 0), (960, 540), (1700, 120), (300, 1000)]
+LIGHT = (2.0, 3.0, 5.0)
+
+
+def splat_buffer(module, seed=1):
+    """A random [SpikeMLP][profile logits][RayMLP][BrightMLP][LineMLP] buffer, SpikeMLP at 0, and
+    the profile, BrightMLP and LineMLP offsets (train_splat.py offsets with no levels)."""
+    spike = int(module.spike_mlp_sizes().w)
+    bright = spike + 24 + int(module.ray_mlp_sizes().w)
+    line = bright + int(module.bright_mlp_sizes().w)
+    n = line + int(module.line_mlp_sizes().w)
+    buf = torch.tensor(np.random.default_rng(seed).normal(scale=0.5, size=n), dtype=torch.float32,
+                       device="cuda")
+    return buf, spike, bright, line
+
+
+def record(module, buf, xy, ray):
+    rows = [module.splat_record_pass(p=spy.int2(*xy), light=spy.float3(*LIGHT), size=spy.int2(*SIZE),
+                                     params=buf, offset=0, ray=ray, row=k) for k in range(3)]
+    return [r.cpu().numpy().reshape(4).astype(np.float64) for r in rows]
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [0, 1, 6, 13])
+def test_engine_record_is_the_training_path(module, ray):
+    """SplatRays' record: the source and ray, LineMLP's parameters and the light times the gain,
+    as train_splat.py source_terms gets them (field vector at the source, gain e^{z_k} / Z)."""
+    buf, _, bright, line = splat_buffer(module)
+    px = torch.tensor(SOURCES, dtype=torch.float32, device="cuda")
+    v = module.source_field(pixel=px, size=spy.int2(*SIZE))
+    lp = module.line_params_pass(v=v, params=buf[line:].clone().requires_grad_(True), offset=0,
+                                 ray=ray).detach().cpu().numpy()
+    with torch.no_grad():
+        gain = (module.ray_gain(v=v, params=buf, offset=bright, ray=ray) / 7).cpu().numpy()
+    for i, xy in enumerate(SOURCES):
+        r0, r1, r2 = record(module, buf, xy, ray)
+        assert np.array_equal(r0, [xy[0], xy[1], ray, 0])
+        assert np.allclose(r1, lp[i], rtol=1e-5, atol=1e-6)
+        assert np.allclose(r2[:3], gain[i] * np.array(LIGHT), rtol=1e-5)
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [2, 5])
+def test_engine_value_is_the_training_splat(module, ray):
+    """SplatLine's light at each pixel around a source is splat_line at q - p times the record's
+    light: what splat_families adds there."""
+    buf, spike, _, _ = splat_buffer(module)
+    xy = SOURCES[1]
+    r0, r1, r2 = record(module, buf, xy, ray)
+    off = window()
+    lp = torch.tensor(r1, dtype=torch.float32, device="cuda").expand(*off.shape[:2], 4).contiguous()
+    want = module.splat_line_pass(off=off, ray=ray, lp=lp.requires_grad_(True), params=buf,
+                                  profile=spike).detach().cpu().numpy()[..., None] * r2[:3]
+    q = (off + torch.tensor(xy, dtype=torch.float32, device="cuda")).int().contiguous()
+    got = module.splat_value_pass(q=q, r0=spy.float4(*r0), r1=spy.float4(*r1), r2=spy.float4(*r2),
+                                  params=buf, offset=0).cpu().numpy()
+    assert want.sum() > 0.5 * r2[:3].min()          # the line is in the window
+    assert np.allclose(got, want, rtol=1e-5, atol=1e-7 * want.max())
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", list(range(14)))
+def test_engine_quad_holds_every_pixel_the_line_covers(module, ray):
+    """Rasterisation shades the pixels whose centres are inside the quad: every offset with
+    -1 < d < 64 and |c| < 8 (splat_line_covers) has its centre inside, with room to spare."""
+    xy = (100, 200)
+    a, b = (module.splat_corners_pass(p=spy.int2(*xy), ray=ray, pair=k) for k in (0, 1))
+    c0, c1, c2 = np.array([a.x, a.y]), np.array([a.z, a.w]), np.array([b.x, b.y])
+    off = window().cpu().numpy()
+    e = np.array([np.cos(ray * 2 * np.pi / 14), np.sin(ray * 2 * np.pi / 14)])
+    d, c = off @ e, off @ np.array([-e[1], e[0]])
+    covered = off[(d > -1) & (d < 64) & (np.abs(c) < 8)]
+    centres = covered + np.array(xy) + 0.5
+    uv = np.linalg.solve(np.stack([c1 - c0, c2 - c0], 1), (centres - c0).T).T   # quad coordinates
+    margin = np.array([1.0 / np.linalg.norm(c1 - c0), 1.0 / np.linalg.norm(c2 - c0)])   # 1 px
+    assert (uv >= margin - 1e-6).all() and (uv <= 1 - margin + 1e-6).all()

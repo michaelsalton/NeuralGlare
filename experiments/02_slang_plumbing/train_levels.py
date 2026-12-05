@@ -130,11 +130,32 @@ def bright_mlp(module):
     return net
 
 
+@functools.cache
+def core_mlp(module):
+    """CoreMLP's shape (glare.slang: the core taps' offsets from the field height; decision log
+    2026-12-05), read as level_mlp(). Its parameters are their own buffer in training."""
+    v = module.core_mlp_sizes()
+    net = LevelMLP(int(v.x), int(v.y), int(v.z), int(v.w))
+    assert net.param_count == (net.inputs * net.hidden + net.hidden) + (
+        net.hidden * net.outputs + net.outputs), f"PARAM_COUNT isn't mlp.slang's layout: {net}"
+    return net
+
+
+def line_mlp(module):
+    """LineMLP's shape (glare.slang, analytic ray splats; decision log 2026-11-30), read as
+    level_mlp(). Its parameters follow BrightMLP's."""
+    v = module.line_mlp_sizes()
+    net = LevelMLP(int(v.x), int(v.y), int(v.z), int(v.w))
+    assert net.param_count == (net.inputs * net.hidden + net.hidden) + (
+        net.hidden * net.outputs + net.outputs), f"PARAM_COUNT isn't mlp.slang's layout: {net}"
+    return net
+
+
 SPIKE_SOURCES = ("mip0", "input")   # the image a model's rays are streaked from (2026-11-05)
 
 
 def engine_layout(module, levels, spikes, source=None, cross=False, bright=False,
-                  ray_storage="fp32"):
+                  ray_storage="fp32", line=False):
     """The layout file the engines read next to a weight file (ParityHarness: glare_params.json):
     the network shapes from glare.slang, the level count, and, with the spike term, its sizes and
     which image its rays are streaked from (source, one of SPIKE_SOURCES). With the per-ray cross
@@ -142,11 +163,13 @@ def engine_layout(module, levels, spikes, source=None, cross=False, bright=False
     brightness (bright, after the cross filter) its parameter count; the keys appear only then, so
     the layout files of earlier runs still match. ray_storage: the format of the ray intermediates
     (train_points.py --ray-storage, efficiency step 1a); `rayStorage` appears only when it isn't
-    fp32, for the same reason. Written by train_points.py next to every export, and by
-    unity_parity.py export for older weights."""
+    fp32, for the same reason. With the splats (line, after brightness; rays from the input),
+    LineMLP's parameter count. Written by train_points.py next to every export, by
+    unity_parity.py export for older weights, and by export_splat.py."""
     assert (source in SPIKE_SOURCES) == spikes, (spikes, source)
     assert spikes or not cross, "the cross filter needs the spike term"
     assert cross or not bright, "per-ray brightness needs the cross filter"
+    assert not line or (bright and source == "input"), "splats need brightness and rays from the input"
     net, lay = level_mlp(module), spike_layout(module)
     layout = {"inputs": net.inputs, "hidden": net.hidden, "outputs": net.outputs,
               "paramCount": net.param_count, "levels": levels,
@@ -162,6 +185,9 @@ def engine_layout(module, levels, spikes, source=None, cross=False, bright=False
     if bright:
         layout |= {"brightParamCount": bright_mlp(module).param_count,
                    "source": "slang/glare.slang LevelMLP, SpikeMLP, RayMLP and BrightMLP"}
+    if line:
+        layout |= {"lineParamCount": line_mlp(module).param_count,
+                   "source": "slang/glare.slang LevelMLP, SpikeMLP, RayMLP, BrightMLP and LineMLP"}
     if ray_storage != "fp32":
         assert spikes, "ray storage without the spike term"
         layout["rayStorage"] = ray_storage

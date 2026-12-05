@@ -18,6 +18,12 @@ Writes outputs/03_train_network/<run>/<study>/report/views/:
     5_loss_curves.png     training and validation loss per run
     6_blend_maps.png      each level's learned blend t over the screen
     7_light_per_path.png  the output split by the image its light enters from (input, mips)
+    9_glow.png            radial glow runs (train_glow.py): around sources where the glow is on,
+                          the reference, the frozen base, the output, the glow's own light and
+                          where the glow brought the output closer to the reference
+    10_glow_vs_H.png      the glow's learned share, theta and outward / inward per test source
+    11_splat_along.png    ray splat runs (train_splat.py --views): the splat's along-ray weight
+                          W(d) per ray family, stepped, S2, trained and the lens's own profile
 
 Efficiency studies (EFFICIENCY; docs/todo/26-11-23_Efficiency-Improvment.md) compare one trained
 model's engine variants, not architectures: their runs share weights, so figures 5-8 would
@@ -53,7 +59,8 @@ from evaluate_gap import load_baselines
 from train_points import EPS, EXPERIMENT, VIEW_PX, view_crop
 
 # Per study, the runs it compares: (study folder, run tag, label). The first is the reference
-# point of the study (the current best when it ran); add an entry for every new ablation.
+# point of the study (the current best when it ran); add an entry for every new ablation. A tag
+# is appended to "train_points" unless it names its script's files itself ("train_glow...").
 STUDY_RUNS = {
     "radial_input": [
         ("baseline", "_lerp_abs_fitted_lr0.0001", "Step 1 baseline: MLP(uv)"),
@@ -112,6 +119,22 @@ STUDY_RUNS = {
         ("ray_cross", "_cross_abs_fitted_lr0.001_ee0.02_mips1", "cross filter (ray_cross)"),
         ("ray_bright", "_bright_abs_fitted_lr0.001_ee0.02_mips1", "+ per-ray brightness"),
     ],
+    "radial_glow": [                    # decision log 2026-12-04: the radial glow, ray_bright frozen
+        ("ray_bright", "_bright_abs_fitted_lr0.001_ee0.02_mips1", "ray_bright (frozen base)"),
+        ("radial_glow", "train_glow_lr0.001", "+ radial glow"),
+    ],
+    "ray_splat": [                      # decision log 2026-12-04 / 05: analytic ray splats
+        ("ray_bright", "_bright_abs_fitted_lr0.001_ee0.02_mips1", "ray_bright (no splats)"),
+        ("ray_splat", "train_splat_lr0.001", "+ splats, stepped profile"),
+        ("ray_splat", "train_splat_curve_lr0.001_init", "+ splats, S2 curve (untrained)"),
+        ("ray_splat", "train_splat_curve_lr0.001", "+ splats, trained curve"),
+    ],
+    "glow_on_splat": [                  # decision log 2026-12-05: the glow retrained on the splats
+        ("ray_bright", "_bright_abs_fitted_lr0.001_ee0.02_mips1", "ray_bright"),
+        ("radial_glow", "train_glow_lr0.001", "ray_bright + glow"),
+        ("ray_splat", "train_splat_curve_lr0.001", "splats (current best)"),
+        ("radial_glow", "train_glow_onsplat_lr0.001", "splats + glow retrained"),
+    ],
     "efficiency": [                     # 2026-11-24: ray_bright's engine variants, one set of weights
         ("ray_bright", "_bright_abs_fitted_lr0.001_ee0.02_mips1",
          "Unoptimised: fp32 rays, four-load bilinear, per-ray passes"),
@@ -155,8 +178,10 @@ def load_runs(run, study):
     """Per compared run: label, its saved view crops and its eval record."""
     runs = []
     for folder, tag, label in STUDY_RUNS[study]:
-        def path(stage, suffix, folder=folder, tag=tag):
-            return Path(run_dir(EXPERIMENT, run, stage, folder)) / f"train_points{tag}{suffix}"
+        stem = tag if tag.startswith("train_") else f"train_points{tag}"
+
+        def path(stage, suffix, folder=folder, stem=stem):
+            return Path(run_dir(EXPERIMENT, run, stage, folder)) / f"{stem}{suffix}"
         runs.append({"label": label, "views": dict(np.load(path("eval", "_views.npz"))),
                      "eval": json.loads(path("eval", "_eval.json").read_text())})
     pos = runs[0]["views"]["pos"]
@@ -492,6 +517,136 @@ def fig_paths(runs, ref, hs, path):
     plt.close(fig)
 
 
+def fig_glow(runs, K, path):
+    """Radial glow runs: one row per glow view source (train_glow.py VIEW_GLOW_H). Log luminance
+    of the reference, the frozen base (the glow's share 0), the output and the glow's own light,
+    on one scale per row; then |log error| of the output minus the base's (blue: the glow brought
+    the output closer to the reference), inside the reference PSF's support."""
+    for r in (r for r in runs if "glow_out" in r["views"]):
+        v = r["views"]
+        hs = v["glow_h"]
+        yy, xx = np.mgrid[:VIEW_PX, :VIEW_PX] - VIEW_PX // 2
+        outside = (np.abs(yy) > K // 2) | (np.abs(xx) > K // 2)
+        names = ["Reference (exact lens)", "Base (glow share 0)", r["label"],
+                 "The glow's own light", "|log err| change: blue closer"]
+        fig, axes = grid(len(hs), len(names), f"Radial glow around sources where it is on (log "
+                         f"luminance, {DECADES} decades; last column log10 ratios, eps {EPS:g})")
+        for i in range(len(hs)):
+            vmax = log_lum(v["glow_ref"][i]).max()
+            for c, key in enumerate(("glow_ref", "glow_base", "glow_out", "glow_term")):
+                im = axes[i, c].imshow(log_lum(v[key][i]), cmap="magma", vmin=vmax - DECADES,
+                                       vmax=vmax, interpolation="nearest")
+            lr = luminance(v["glow_ref"][i]) + EPS
+            err = {k: np.abs(np.log10((luminance(v[k][i]) + EPS) / lr))
+                   for k in ("glow_base", "glow_out")}
+            change = err["glow_out"] - err["glow_base"]
+            rgba = DIVERGING(np.clip((-change + 0.25) / 0.5, 0, 1))
+            rgba[outside] = matplotlib.colors.to_rgba(OUTSIDE)
+            axes[i, 4].imshow(rgba, interpolation="nearest")
+            inside = ~outside
+            axes[i, 4].set_xlabel(f"mean |log err| {err['glow_base'][inside].mean():.3f} "
+                                  f"-> {err['glow_out'][inside].mean():.3f}", fontsize=7)
+            share = luminance(v["glow_term"][i]).sum() / luminance(v["glow_out"][i]).sum()
+            axes[i, 3].set_xlabel(f"{share:.2%} of the light in the crop", fontsize=7)
+        label_grid(axes, names, hs)
+        fig.colorbar(im, ax=axes[:, :4], location="bottom", shrink=0.5, pad=0.04,
+                     label=f"log10 luminance ({DECADES} decades)")
+        sm = plt.cm.ScalarMappable(cmap=DIVERGING, norm=plt.Normalize(-0.25, 0.25))
+        fig.colorbar(sm, ax=axes[:, 4], location="bottom", shrink=0.9, pad=0.04,
+                     label="|log10 err| base - output:\nblue the glow helped, orange it hurt")
+        fig.savefig(path, dpi=110, bbox_inches="tight")
+        plt.close(fig)
+
+
+def fig_glow_vs_h(runs, path):
+    """The glow's learned parameters per test source against H, at init (pre-fitted to the
+    shortfall oracle) and trained: its share of the light (G), theta, and b_out / b_in, with the
+    design row's predictions (share ~0 below H ~0.55, outward / inward 1.1 - 1.9)."""
+    for r in (r for r in runs if "glow_out" in r["views"]
+              and "per_source" in r["eval"]["results"]["trained"]):   # not train_glow --on-splat
+        res = r["eval"]["results"]
+        fig, axes = plt.subplots(1, 3, figsize=(13.5, 3.8))
+        fig.suptitle("Radial glow: learned parameters per test source against field height H",
+                     fontsize=11)
+        panels = [("share", "glow's share of the light (G, log)"), ("theta_deg", "theta (deg)"),
+                  ("out_over_in", "outward / inward (b_out / b_in)")]
+        for ax, (key, label) in zip(axes, panels):
+            for i, (name, style) in enumerate((("init", "--"), ("trained", "-"))):
+                ps = sorted(res[name]["per_source"], key=lambda p: p["H"])
+                hs = [p["H"] for p in ps]
+                ys = [p[key][1] if key == "share" else p[key] for p in ps]
+                ax.plot(hs, ys, ls=style, marker="o", ms=3.5, lw=1.6, color=SERIES[i],
+                        label="pre-fit (init)" if name == "init" else "trained")
+            if key == "share":
+                ax.set_yscale("log")
+                ax.axvline(0.55, color=MUTED, lw=0.8, ls=":")
+            if key == "out_over_in":
+                ax.axhspan(1.1, 1.9, color=GRID, zorder=0, label="predicted 1.1 - 1.9")
+                ax.axhline(1.0, color=MUTED, lw=0.8, ls=":")
+            ax.set_xlabel("H")
+            ax.set_ylabel(label)
+            ax.grid(True, color=GRID, lw=0.6)
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+            ax.legend(fontsize=7, frameon=False)
+        fig.tight_layout()
+        fig.savefig(path, dpi=110, bbox_inches="tight")
+        plt.close(fig)
+
+
+ALONG_FROM = 9                      # 11_splat_along: glare.slang SPLAT_CURVE_D0
+ALONG = (("stepped", "stepped (the streak's base-4 digits)", 0, "-"),
+         ("s2", "S2: fitted to the lens, untrained", 1, "-"),
+         ("trained", "trained curve", 2, "-"),
+         ("lens", "lens (measured, 129 training PSFs)", None, ":"))
+
+
+def fig_along(runs, path):
+    """Ray splat runs: the along-ray weight W(d) a splat line carries at distance d from its source,
+    per ray family. Top, log-log: below d = ALONG_FROM every curve is the streak's trained digit
+    profile; from there on the curves keep the same far light and differ only in shape (glare.slang
+    along_weight_curve). The lens's profile (its core included below ALONG_FROM, so drawn only from
+    there) is scaled to that far light too. Bottom: each curve over S2's from ALONG_FROM on, which
+    shows the stepped profile's steps at 16 / 32 / 48 px and what training changed."""
+    for r in (r for r in runs if "along_trained" in r["views"]):
+        v = r["views"]
+        n = v["along_trained"].shape[1]
+        d = np.arange(n)
+        fig, axes = plt.subplots(2, 2, figsize=(11, 6.6), sharex=True,
+                                 gridspec_kw={"height_ratios": [3, 2]})
+        fig.suptitle(f"Splat along-ray weight W(d) per ray family (from d = {ALONG_FROM} the far "
+                     "light is fixed, only the shape is learned)", fontsize=11)
+        for f in (0, 1):
+            top, bottom = axes[0, f], axes[1, f]
+            s2 = v["along_s2"][f]
+            for key, label, slot, ls in ALONG:
+                w = v[f"along_{key}"][f]
+                keep = (d >= (ALONG_FROM if key == "lens" else 1)) & (w > 0)
+                style = {"ls": ls, "lw": 1.2 if slot is None else 2,
+                         "color": INK if slot is None else SERIES[slot]}
+                top.plot(d[keep], w[keep], label=label, **style)
+                far = keep & (d >= ALONG_FROM)
+                bottom.plot(d[far], w[far] / s2[far], **style)
+            for ax in (top, bottom):
+                ax.axvline(ALONG_FROM, color=MUTED, lw=0.8, ls="--")
+                ax.set_xscale("log")
+                ax.grid(True, color=GRID, lw=0.6, which="both")
+                for side in ("top", "right"):
+                    ax.spines[side].set_visible(False)
+            top.text(ALONG_FROM * 1.03, 0.98, "curve starts", transform=top.get_xaxis_transform(),
+                     fontsize=7, color=MUTED, va="top")
+            top.set_yscale("log")
+            top.set_title(f"{'even' if f == 0 else 'odd'} rays", fontsize=9)
+            bottom.axhline(1, color=MUTED, lw=0.8)
+            bottom.set_xlabel("distance along the ray d (px)")
+        axes[0, 0].set_ylabel("W(d)")
+        axes[1, 0].set_ylabel("W(d) / S2's")
+        axes[0, 0].legend(fontsize=7, frameon=False, loc="lower left")
+        fig.tight_layout()
+        fig.savefig(path, dpi=110, bbox_inches="tight")
+        plt.close(fig)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", choices=RUNS, default="default")
@@ -525,6 +680,9 @@ def main():
     fig_blend(runs, out / "6_blend_maps.png")
     fig_paths(runs, crops["reference"], hs, out / "7_light_per_path.png")
     fig_core_taps(runs, out / "8_core_taps.png")
+    fig_glow(runs, K, out / "9_glow.png")
+    fig_glow_vs_h(runs, out / "10_glow_vs_H.png")
+    fig_along(runs, out / "11_splat_along.png")
     print(f"wrote {out}")
 
 

@@ -26,6 +26,11 @@ MonoBehaviour:
     spikeCompositeBright: {fileID: 7200000, guid: d2c8283abac05d244b27592587b8904f, type: 3}
     streakToStack: {fileID: 7200000, guid: fbfb8e817eb44b01bad89f4bbaf8fb0c, type: 3}
     spikeCompositeStack: {fileID: 7200000, guid: 57531019b97846899379cfd2641842a2, type: 3}
+    splatDetect: {fileID: 7200000, guid: 56dfb33382dd42bc9f50555bc883a935, type: 3}
+    splatSetup: {fileID: 7200000, guid: d046b0773b5b45bc9613e1ec5524d6fb, type: 3}
+    splatRays: {fileID: 7200000, guid: caabd10bd15e4fba977d277f0b5ba709, type: 3}
+    spikeCompositeStackSplat: {fileID: 7200000, guid: 634c40ae85284983b6c4a981a7fba543, type: 3}
+    splatLine: {fileID: 4800000, guid: fd1db078cf894a2b9c8dd88e4964be39, type: 3}
   weights: {fileID: 4900000, guid: 7a413a749c71e9c47a7e2affc09b582e, type: 3}
   layout: {fileID: 4900000, guid: 88bd862d20f222d4bb11420afdd76c3c, type: 3}
   passEvent: 550

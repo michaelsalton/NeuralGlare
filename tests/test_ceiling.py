@@ -146,3 +146,38 @@ def test_ray_band_sits_on_the_banks_rays():
     y, x = np.mgrid[:psf.shape[0], :psf.shape[0]]
     far = np.hypot(x - c, y - c) > 10
     assert lum[m["rays"] & far].mean() > 10 * lum[m["glow"] & far].mean()
+
+
+def _fine_gaussian(K, s, sigma, shift=(0.0, 0.0)):
+    """A K*s x K*s fine-grid Gaussian (3 channels) about the centre pixel's centre, plus shift."""
+    n = K * s
+    c = (n - 1) / 2
+    y, x = np.mgrid[:n, :n]
+    g = np.exp(-((x - c - shift[0]) ** 2 + (y - c - shift[1]) ** 2) / (2 * sigma ** 2))
+    return np.repeat((g / g.sum())[..., None], 3, axis=2)
+
+
+def test_aperture_mean_keeps_a_symmetric_kernel():
+    """Decision log 2026-12-04: the mean of the 14 copies is a projection, so a round kernel
+    (already 7-fold mirror-symmetric) comes back as itself, light included, up to cubic rotation."""
+    K, s = 21, 5
+    fine = _fine_gaussian(K, s, sigma=12.0)
+    assert len(ceiling.aperture_copies(fine)) == 14
+    mean = ceiling.aperture_mean_psf(None, fine, s)
+    exact = ceiling.bin_fine(fine, s)
+    assert np.abs(mean - exact).max() < 1e-3 * exact.max()
+    assert mean.sum() == pytest.approx(exact.sum(), rel=1e-3)
+
+
+def test_aperture_mean_removes_an_offset():
+    """An off-centre blob isn't symmetric: its mean spreads it over 14 positions about the
+    centre, keeping its light (the asymmetric part, exact - mean, sums to ~0)."""
+    K, s = 21, 5
+    fine = _fine_gaussian(K, s, sigma=4.0, shift=(20.0, 8.0))     # (4, 1.6) px from the centre
+    mean = ceiling.aperture_mean_psf(None, fine, s)
+    exact = ceiling.bin_fine(fine, s)
+    assert mean.sum() == pytest.approx(exact.sum(), rel=1e-2)
+    assert mean.max() < 0.3 * exact.max()
+    # symmetric about the horizontal axis, which the blob isn't
+    assert np.abs(mean - mean[::-1]).max() < 0.02 * mean.max()
+    assert np.abs(exact - exact[::-1]).max() > 0.5 * exact.max()

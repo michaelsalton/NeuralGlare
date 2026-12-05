@@ -382,16 +382,22 @@ def render(bank, sel, shape):
     return img, ref
 
 
-def level(module, mip, low, params, k):
-    """Upsample level k at mip's resolution: w0 * mip + w1 * bilinear(low), network k."""
+def level(module, mip, low, params, k, core=None):
+    """Upsample level k at mip's resolution: w0 * mip + w1 * bilinear(low), network k. core:
+    CoreMLP's parameters (the full-resolution level's core offsets, glare.slang upsample_core;
+    decision log 2026-12-05), or None."""
     h, w = mip.shape[:2]
+    if core is not None:
+        return module.upsample_core_chain_pass(texel=spy.grid((h, w)), out_size=spy.int2(w, h),
+                                               mip=mip, low=low, params=params,
+                                               offset=k * level_mlp(module).param_count, core=core)
     return module.upsample_chain_pass(texel=spy.grid((h, w)), out_size=spy.int2(w, h), mip=mip,
                                       low=low, params=params,
                                       offset=k * level_mlp(module).param_count)
 
 
 def spikes(module, source, base, params, offset, families=False, cross=False, bright=False,
-           store=None, pre_exposure=RAY_PRE_EXPOSURE, stack=None):
+           store=None, pre_exposure=RAY_PRE_EXPOSURE, stack=None, splat=None, parts=False):
     """The spike term (glare.slang): every ray streaked from source (mip 0 or the input frame,
     SPIKE_SOURCE) in its passes, each family's rays summed, then mixed into the full-resolution
     output base by SpikeMLP. offset: where the spike section starts in params (SpikeMLP, then the
@@ -406,11 +412,17 @@ def spikes(module, source, base, params, offset, families=False, cross=False, br
     holds k times the light; the engine's must match for parity (unity_run.json preExposure).
     stack: the ray-stack path (RAY_STACK when None; only with brightness and source at base's
     resolution): every ray's last pass stored, stacked, and the composite does the cross filter,
-    brightness and family sums. No family sums exist then: families returns None for them."""
+    brightness and family sums. No family sums exist then: families returns None for them.
+    splat: (even, odd) splat family sums (train_splat.py, decision log 2026-11-30), added by the
+    composite next to the streaked families; ray stack only. parts: return (base, the stacked
+    rays as stored) instead of the composite, for a term a composite of its own adds
+    (train_glow.py, decision log 2026-12-04); ray stack only."""
     assert cross or not bright, "per-ray brightness needs the cross filter"
     stackable = bright and source.shape == base.shape
     stack = (RAY_STACK and stackable) if stack is None else stack
     assert stackable or not stack, "the ray stack needs brightness and rays at base's resolution"
+    assert splat is None or stack, "splats need the ray stack"
+    assert not parts or stack, "parts need the ray stack"
     store = store or RAY_STORE
     lay = spike_layout(module)
     profile = offset + lay.net.param_count
@@ -445,6 +457,14 @@ def spikes(module, source, base, params, offset, families=False, cross=False, br
                                                          stage=lay.passes - 1,
                                                          scale=ray_scale(k, lay.passes == 1, True))
     h, w = base.shape[:2]
+    if parts:
+        return base, torch.stack(last)
+    if stack and splat is not None:                 # analytic splats (decision log 2026-11-30)
+        out = module.spike_stack_splat_pass(texel=spy.grid((h, w)), out_size=spy.int2(w, h),
+                                            base=base, rays=torch.stack(last), splat_even=splat[0],
+                                            splat_odd=splat[1], params=params, offset=offset,
+                                            scale=ray_scale(k, False, True))
+        return (out, None) if families else out
     if stack:                                       # the stack is stored as the streaks (rayStack)
         out = module.spike_stack_pass(texel=spy.grid((h, w)), out_size=spy.int2(w, h), base=base,
                                       rays=torch.stack(last), params=params, offset=offset,
@@ -456,11 +476,17 @@ def spikes(module, source, base, params, offset, families=False, cross=False, br
     return (out, acc) if families else out
 
 
-def glare(module, mips, src, params, source="mip0"):
+def glare(module, mips, src, params, source="mip0", streak_src=None, splat=None, parts=False,
+          core=None):
     """The pyramid (levels 0..n-1), the full-resolution level n, whose mip is the input, and
     the spike term on top if params hold one, its rays streaked from `source` (SPIKE_SOURCE).
     0 mips: the full-resolution level's low image is the input itself, so its low tap is a
-    second centre tap (a bilinear fetch at texel centres, at equal size, is exact): no blur."""
+    second centre tap (a bilinear fetch at texel centres, at equal size, is exact): no blur.
+    streak_src, splat (train_splat.py, decision log 2026-11-30): the image the rays are streaked
+    from in place of the input ((1 - s) times it), and the (even, odd) splat family sums the
+    composite adds; the pyramid still sees all of src. parts (train_glow.py): return spikes()'s
+    (base, ray stack) instead of the composite. core: CoreMLP's parameters for the
+    full-resolution level (level()), or None."""
     out = mips[-1] if mips else src
     if len(mips) <= 1 and torch.is_grad_enabled():
         # slangpy 0.43.1 on Vulkan can't run the backward of a lone level whose DiffTensor `low`
@@ -468,13 +494,17 @@ def glare(module, mips, src, params, source="mip0"):
         out = out.detach().requires_grad_()
     for k in reversed(range(len(mips) - 1)):
         out = level(module, mips[k], out, params, k)
-    out = level(module, src, out, params, level_count(mips) - 1)
+    out = level(module, src, out, params, level_count(mips) - 1, core)
     spikes_on, cross_on, bright_on = spike_parts(module, params.numel(), level_count(mips))
     if spikes_on:
         assert source == "input" or mips, "rays from mip 0 need a mip"
-        out = spikes(module, src if source == "input" else mips[0], out, params,
+        assert streak_src is None or source == "input", "a streak source replaces the input only"
+        rays_from = streak_src if streak_src is not None else (src if source == "input" else mips[0])
+        out = spikes(module, rays_from, out, params,
                      level_count(mips) * level_mlp(module).param_count, cross=cross_on,
-                     bright=bright_on)
+                     bright=bright_on, splat=splat, parts=parts)
+    else:
+        assert splat is None and not parts, "splats and parts need the spike term"
     return out
 
 

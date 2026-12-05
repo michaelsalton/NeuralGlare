@@ -1,0 +1,6 @@
+#pragma kernel SplatSetup
+
+// Declared here, not in the generated HLSL: Unity only binds plain uniforms in $Globals
+int _SplatCapacity;   // sources _SplatSources holds (GlareChain.SplatCapacity)
+
+#include "../Generated/glare_SplatSetup.hlsl"
