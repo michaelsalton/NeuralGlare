@@ -86,6 +86,61 @@ def offsets(module, n_levels):
     return Offsets(spike, spike + lay.net.param_count, bright, bright + bright_mlp(module).param_count)
 
 
+N_CURVE = 2 * 2         # the smooth along-ray curve's (b, g) per family (glare.slang along_weight_curve)
+
+
+def line_sizes(module):
+    """The parameter counts of the line networks: {count: kind}, kind 'grey' (LineMLP or
+    LineMLPWide, one line per ray) or 'rgb' (LineRGBMLP, a line per colour channel)."""
+    return {line_mlp(module).param_count: "grey", line_mlp(module, wide=True).param_count: "grey",
+            line_mlp(module, rgb=True).param_count: "rgb"}
+
+
+def is_rgb(module, line):
+    kind = line_sizes(module).get(line.numel())
+    assert kind is not None, f"{line.numel()} LineMLP parameters"
+    return kind == "rgb"
+
+
+def line_params(module, line, v, ray):
+    """The line parameters (a, b, a', b') of ray `ray` at field vectors v from the LineMLP buffer
+    `line`, told apart by its size: line_params_pass (LineMLP, 8 hidden), line_params_wide_pass
+    (LineMLPWide, 32 hidden; decision log 2026-12-06, wider LineMLP row), each (S, 4); or
+    line_params_rgb_pass (LineRGBMLP, a line per colour channel; decision log 2026-12-06, splat
+    line per colour channel row), (S, 3, 4) with channels R, G, B."""
+    if is_rgb(module, line):
+        return torch.stack([module.line_params_rgb_pass(v=v, params=line, offset=0, ray=ray, channel=c)
+                            for c in range(3)], 1)
+    fn = (module.line_params_pass if line.numel() == line_mlp(module).param_count
+          else module.line_params_wide_pass)
+    return fn(v=v, params=line, offset=0, ray=ray)
+
+
+def rgb_from_grey(module, line):
+    """LineRGBMLP from LineMLPWide `line`: the hidden layer copied, the output rows and biases
+    repeated per channel (channel-major), so every channel draws the grey line (decision log
+    2026-12-06, splat line per colour channel row: the init; tests/test_splat.py
+    test_rgb_init_copy_reproduces_grey)."""
+    net, rgb = line_mlp(module, wide=True), line_mlp(module, rgb=True)
+    assert line.numel() == net.param_count and rgb.hidden == net.hidden and rgb.outputs == 3 * net.outputs
+    o = net.inputs * net.hidden + net.hidden
+    w2 = line[o:o + net.hidden * net.outputs].reshape(net.outputs, net.hidden)
+    b2 = line[o + net.hidden * net.outputs:]
+    out = torch.cat([line[:o], w2.repeat(3, 1).reshape(-1), b2.repeat(3)]).contiguous()
+    assert out.numel() == rgb.param_count
+    return out
+
+
+def split_splat(module, full, off, n_tail=0):
+    """A splat weight file [ray_bright][LineMLP][curve][tail of n_tail] as (base, line, curve,
+    tail), each contiguous; LineMLP's size (8 or 32 hidden, or the per-channel LineRGBMLP) read
+    from the file's."""
+    n_line = full.numel() - off.line - N_CURVE - n_tail
+    assert n_line in line_sizes(module), f"{full.numel()} parameters: no LineMLP size fits"
+    cut = np.cumsum([off.line, n_line, N_CURVE])
+    return tuple(full[a:b].contiguous() for a, b in zip([0, *cut], [*cut, full.numel()]))
+
+
 def line_init(gen, module):
     """LineMLP as a thin straight line everywhere: output weights 0, biases (0, 0, ln SIGMA0, 0)."""
     net = line_mlp(module)
@@ -141,31 +196,42 @@ def splat_families(module, sources, lines, gains, params, profile, shape, table=
     fams = [torch.zeros(h * w, 3, device=sources.device) for _ in range(2)]
     if n == 0:
         return [f.reshape(h, w, 3) for f in fams]
+    rgb = lines.dim() == 4          # (S, RAYS, 3, 4): a line per colour channel (LineRGBMLP)
+    assert not rgb or pad is not None, "per-channel lines are drawn with the trained curve only"
+
+    def draw(k, lp, ow):
+        lp = lp[:, None, None, :].expand(-1, off.shape[1], off.shape[2], -1).contiguous()
+        if pad is not None:
+            return module.splat_line_w_pass(ow=ow, ray=k, lp=lp)
+        if table is None:
+            return module.splat_line_pass(off=off, ray=k, lp=lp, params=params, profile=profile)  # (S, B, B)
+        return module.splat_line_table_pass(off=off, ray=k, lp=lp, table=table)
+
     for k in range(lines.shape[1]):
-        lp = lines[:, k, None, None, :].expand(-1, off.shape[1], off.shape[2], -1).contiguous()
+        ow = None
         if pad is not None:
             d0 = module.splat_d0_pass(off=off, ray=k).long()
             wt = torch.stack([pad[k % 2][(d0 + j).clamp(0, pad.shape[1] - 1)] for j in (1, 2)], -1)
             ow = torch.cat([off, wt], -1).contiguous()         # one tensor: fits the push constants
-            v = module.splat_line_w_pass(ow=ow, ray=k, lp=lp)
-        elif table is None:
-            v = module.splat_line_pass(off=off, ray=k, lp=lp, params=params, profile=profile)  # (S, B, B)
+        if rgb:     # each channel's own line, its own light (the same W_f and gain)
+            v = torch.stack([draw(k, lines[:, k, c], ow) for c in range(3)], -1)        # (S, B, B, 3)
+            val = v * gains[:, k, None, None, None] * sources[:, None, None, 2:5]
         else:
-            v = module.splat_line_table_pass(off=off, ray=k, lp=lp, table=table)
-        val = (v * gains[:, k, None, None])[..., None] * sources[:, None, None, 2:5]
+            v = draw(k, lines[:, k], ow)
+            val = (v * gains[:, k, None, None])[..., None] * sources[:, None, None, 2:5]
         fams[k % 2] = fams[k % 2].index_add(0, index, val[inside])
     return [f.reshape(h, w, 3) for f in fams]
 
 
 def source_terms(module, sources, base, line, off, shape, oracle=None):
-    """Each source's field vector, line parameters (S, RAYS, 4) and gains e^{z_k} / Z (S, RAYS).
-    Lines from LineMLP (`line`, its own buffer), or from `oracle`: {(x, y): (RAYS, 4)}."""
+    """Each source's field vector, line parameters (S, RAYS, 4), or (S, RAYS, 3, 4) per colour
+    channel from LineRGBMLP, and gains e^{z_k} / Z (S, RAYS). Lines from LineMLP (`line`, its own
+    buffer), or from `oracle`: {(x, y): (RAYS, 4)}."""
     h, w = shape[:2]
     rays = spike_layout(module).rays
     v = module.source_field(pixel=sources[:, :2].contiguous(), size=spy.int2(w, h))
     if oracle is None:
-        lines = torch.stack([module.line_params_pass(v=v, params=line, offset=0, ray=k)
-                             for k in range(rays)], 1)
+        lines = torch.stack([line_params(module, line, v, k) for k in range(rays)], 1)
     else:
         lines = torch.tensor(np.stack([oracle[(int(x), int(y))] for x, y in
                                        sources[:, :2].cpu().numpy()]),
@@ -510,8 +576,377 @@ def curve_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir
     print("\n" + report)
 
 
+# -------------------------------------------------------------- LineMLP pre-fitted to the lens
+PREFIT_START = "train_splat_curve_lr0.001"     # the current best's splat model: its LineMLP and curve
+PREFIT_STEPS = 2000
+PREFIT_STEPS_WIDE = 5000                        # LineMLPWide (the capacity probe's w32 kept falling)
+PREFIT_LR = 1e-2
+PREFIT_D = (12.0, 16.0, 24.0, 32.0, 48.0)       # px along the ray where the lines are compared
+PREFIT_MU_PX = 0.1                              # the pre-fit loss's scales: offset (px), ln width
+PREFIT_LNSIGMA = 0.1
+
+
+def line_targets(module, line, positions, shape):
+    """LineMLP's (a, b, a', b') at sources `positions`, (S, RAYS, 4), or (S, RAYS, 3, 4) per
+    colour channel (LineRGBMLP), differentiable in line."""
+    h, w = shape[:2]
+    pix = torch.tensor(np.asarray(positions, np.float32), device="cuda")
+    v = module.source_field(pixel=pix, size=spy.int2(w, h))
+    return torch.stack([line_params(module, line, v, k) for k in range(spike_layout(module).rays)], 1)
+
+
+def line_curves(lp):
+    """Offset (px) and ln width at PREFIT_D of lines lp (..., 4): glare.slang splat_line_at."""
+    d = torch.tensor(PREFIT_D, dtype=lp.dtype, device=lp.device) if torch.is_tensor(lp) else np.asarray(PREFIT_D)
+    lib = torch if torch.is_tensor(lp) else np
+    mu = lp[..., 0:1] + lp[..., 1:2] * d / 16.0
+    ln_sigma = lp[..., 2:3] + lp[..., 3:4] * lib.log(d / 16.0)
+    return mu, ln_sigma
+
+
+def prefit_lines(module, line0, positions, targets, shape, log, steps=PREFIT_STEPS):
+    """LineMLP fitted (Adam, `steps`, PREFIT_LR) from line0 to the lens's lines `targets`
+    (S, RAYS, 4) at the training sources: offset and ln width at PREFIT_D, in units of
+    PREFIT_MU_PX and PREFIT_LNSIGMA."""
+    line = line0.clone().requires_grad_(True)
+    mu_t, ls_t = (torch.tensor(x, dtype=torch.float32, device="cuda") for x in line_curves(targets))
+    opt = torch.optim.Adam([line], lr=PREFIT_LR)
+    for step in range(steps + 1):
+        mu, ls = line_curves(line_targets(module, line, positions, shape))
+        l_mu = (((mu - mu_t) / PREFIT_MU_PX) ** 2).mean()
+        l_ls = (((ls - ls_t) / PREFIT_LNSIGMA) ** 2).mean()
+        loss = l_mu + l_ls
+        if step % 250 == 0:
+            log.append({"step": step, "mu": l_mu.item(), "ln_sigma": l_ls.item()})
+            print(f"pre-fit {step:5d}: offset {l_mu.item():.4f}  ln width {l_ls.item():.4f}", flush=True)
+        if step == steps:
+            break
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+    return line.detach()
+
+
+def line_table(module, lines_by_name, fits, positions, shape):
+    """Per H bin and r in PREFIT_D: medians of each named LineMLP's width and |offset error| at
+    the given sources, against their fitted lines `fits` (S, RAYS, 4); and the edge's width slope
+    (ln sigma at 48 px - at 12 px)."""
+    h, w = shape[:2]
+    H = np.array([tp.field_height(x, y, w, h) for x, y in positions])
+    bins = {name: (H >= lo) & (H < hi) for name, lo, hi in tp.BINS}
+    mu_f, ls_f = line_curves(fits)
+    out = {}
+    for name, lp in lines_by_name.items():
+        mu, ls = line_curves(lp)
+        out[name] = {b: {"sigma": np.median(np.exp(ls[m]), axis=(0, 1)).tolist(),
+                         "mu_err": np.median(np.abs(mu[m] - mu_f[m]), axis=(0, 1)).tolist(),
+                         "slope": float(np.median(ls[m][..., -1] - ls[m][..., 0]))}
+                     for b, m in bins.items()}
+    out["fit"] = {b: {"sigma": np.median(np.exp(ls_f[m]), axis=(0, 1)).tolist(), "mu_err": [0.0] * len(PREFIT_D),
+                      "slope": float(np.median(ls_f[m][..., -1] - ls_f[m][..., 0]))} for b, m in bins.items()}
+    return out
+
+
+def prefit_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir, rng):
+    """--prefit-lines (decision log 2026-12-05, LineMLP pre-fit row): targets from the training
+    PSFs (1x fits), the 1x check on the test PSFs, the pre-fit from PREFIT_START's LineMLP, then
+    the fine-tune with PREFIT_START's curve. Writes train_splat_prefit{tag}{_eval.json,
+    _params.npy, .md} and, for the glow step, the pre-fit alone as train_splat_prefit{tag}_init.
+    --line-hidden 32 (decision log 2026-12-06, wider LineMLP row): LineMLPWide instead, from
+    init_params (seed) with the targets' mean as its output bias, PREFIT_STEPS_WIDE steps; the
+    runs are named train_splat_prefit_w32{tag}."""
+    import error_split as es
+    import line_oracle as lo
+    tag = f"_lr{args.lr:g}" + (f"_seed{args.seed}" if args.seed else "")
+    wide = args.line_hidden != line_mlp(module).hidden
+    assert not wide or args.line_hidden == line_mlp(module, wide=True).hidden, "--line-hidden: 8 or 32"
+    name = f"train_splat_prefit{'_w%d' % args.line_hidden if wide else ''}{tag}"
+    start = torch.from_numpy(np.load(out_dir["fits"] / f"{PREFIT_START}_params.npy")).cuda()
+    base, line_s, curve_s, _ = split_splat(module, start, off)
+    train_sel = bank["split"] == "train"
+    train_pos = [tuple(int(v) for v in p) for p in bank["pos_px"][train_sel]]
+    test_img, test_ref, test_pos = scored["test"]
+    test_psfs = bank["psf"][bank["split"] == "test"]
+    test_bank_pos = [tuple(int(v) for v in p) for p in bank["pos_px"][bank["split"] == "test"]]
+    assert test_bank_pos == [tuple(int(v) for v in p) for p in test_pos], "test sources out of order"
+    t0 = time.perf_counter()
+    with ProcessPoolExecutor() as pool:
+        targets = np.stack(list(pool.map(lo.pixel_lines, bank["psf"][train_sel])))
+        test_fits = np.stack(list(pool.map(lo.pixel_lines, test_psfs)))
+    print(f"lines fitted on {len(targets)} training and {len(test_fits)} test PSFs "
+          f"({time.perf_counter() - t0:.0f} s)", flush=True)
+
+    prefit_log = []
+    steps = PREFIT_STEPS
+    line_0 = line_s
+    if wide:
+        net = line_mlp(module, wide=True)
+        line_0 = init_params(torch.Generator().manual_seed(args.seed), net)
+        line_0[-net.outputs:] = torch.tensor(targets.reshape(-1, net.outputs).mean(0), dtype=line_0.dtype)
+        line_0, steps = line_0.cuda(), PREFIT_STEPS_WIDE
+    line_p = prefit_lines(module, line_0, train_pos, targets, shape, prefit_log, steps)
+    with torch.no_grad():
+        held_out = line_table(module, {"current": line_targets(module, line_s, test_pos, shape).cpu().numpy(),
+                                       "pre-fit": line_targets(module, line_p, test_pos, shape).cpu().numpy()},
+                              test_fits, test_pos, shape)
+
+    data = HostFrames(module, [tp.render(bank, sel, shape) for sel in frames], args.mips)
+    val_img, val_ref, _ = scored["val"]
+    val_data = HostFrames(module, [(val_img, val_ref)], args.mips)
+    line_t, curve_t, curve_log, seconds = train(module, data, val_data, base, line_p, off, args, rng, curve_s)
+    with torch.no_grad():
+        held_out["fine-tuned"] = line_table(
+            module, {"x": line_targets(module, line_t, test_pos, shape).cpu().numpy()},
+            test_fits, test_pos, shape)["x"]
+
+    current = json.loads((out_dir["eval"] / f"{PREFIT_START}_eval.json").read_text())["results"]["trained"]
+    results = {}
+    for which, ln, cv in (("init", line_p, curve_s), ("trained", line_t, curve_t)):
+        records, n = score(module, base, ln, off, scored["test"], size, ppd, args.mips, curve=cv)
+        val_records, _ = score(module, base, ln, off, scored["val"], size, ppd, args.mips, curve=cv)
+        results[which] = {"summary": tp.summarize(records), "records": records, "sources": n,
+                          "val": {"flip": float(np.mean([r["flip"] for r in val_records])),
+                                  "records": val_records}}
+        s = results[which]["summary"]
+        print(f"{which}: val {results[which]['val']['flip']:.5f}  test {s['centre']['flip']:.4f} / "
+              f"{s['mid']['flip']:.4f} / {s['edge']['flip']:.4f}", flush=True)
+    # check (last: slangpy fixes each entry point's differentiability at its first call, so the
+    # no-grad render waits until training is done): the 1x fits drawn as line_oracle.py's lens
+    # line score as its 5x fits
+    best = torch.from_numpy(np.load(Path(run_dir(tp.EXPERIMENT, args.run, "fits", es.MODEL[0]))
+                                    / f"{es.MODEL[1]}_params.npy")).cuda()
+    fit_at = dict(zip(test_bank_pos, test_fits))
+
+    def lens_lines(sources, lines):
+        out = lines.clone()
+        for i, (x, y) in enumerate(sources[:, :2].long().cpu().numpy()):
+            if (int(x), int(y)) in fit_at:
+                out[i] = torch.tensor(fit_at[(int(x), int(y))], dtype=out.dtype, device=out.device)
+        return out
+    frame = lo.render(module, test_img, test_ref.astype(np.float32), best, lens_lines)
+    check_sum = tp.summarize(tp.window_records(frame, test_ref, test_pos, size, ppd))
+    five = json.loads((Path(run_dir(tp.EXPERIMENT, args.run, "eval", lo.STUDY)) / "line_oracle_eval.json")
+                      .read_text())["results"]["lens line"]
+    check = all(abs(check_sum[b]["flip"] - five[b]["flip"]) <= DELTA_COMA for b in ("centre", "mid", "edge"))
+    print("1x check: " + " / ".join(f"{check_sum[b]['flip']:.4f} vs {five[b]['flip']:.4f}"
+                                    for b in ("centre", "mid", "edge")) + f": {check}", flush=True)
+
+    common = {"environment": environment(module.device), "args": vars(args), "start": PREFIT_START,
+              "offsets": off._asdict(), "line_hidden": args.line_hidden,
+              "prefit": {"steps": steps, "lr": PREFIT_LR, "d": PREFIT_D,
+                                                     "scales": [PREFIT_MU_PX, PREFIT_LNSIGMA], "log": prefit_log},
+              "check_1x": {"summary": check_sum, "five_x": five, "passed": check},
+              "held_out_lines": held_out, "current": {"summary": current["summary"], "val_flip": current["val"]["flip"]}}
+    np.save(out_dir["fits"] / f"{name}_init_params.npy", torch.cat([base, line_p, curve_s]).cpu().numpy())
+    np.save(out_dir["fits"] / f"{name}_params.npy", torch.cat([base, line_t, curve_t]).cpu().numpy())
+    (out_dir["eval"] / f"{name}_init_eval.json").write_text(json.dumps(
+        {**common, "note": "the pre-fit alone; 'trained' holds its scores, for train_glow --splat-base",
+         "results": {"trained": results["init"]}}, indent=2))
+    (out_dir["eval"] / f"{name}_eval.json").write_text(json.dumps(
+        {**common, "seconds": seconds, "curve": curve_log, "results": results}, indent=2))
+
+    def lines_md(b):
+        return "\n".join(f"| {b} | {n} | " + " / ".join(f"{s:.3f}" for s in v[b]["sigma"]) + " | "
+                         + " / ".join(f"{e:.3f}" for e in v[b]["mu_err"]) + f" | {v[b]['slope']:+.3f} |"
+                         for n, v in held_out.items())
+    rows = [("current best's splat model (" + PREFIT_START + ")", current["summary"]),
+            ("pre-fit only", results["init"]["summary"]), ("**pre-fit + fine-tuned**", results["trained"]["summary"])]
+    report = (f"# Phase 2, ray splats: LineMLP ({args.line_hidden} hidden) pre-fitted to the lens's lines "
+              f"({args.run})\n\n{tp.table(rows)}\n\n"
+              f"Validation frame mean FLIP: current {current['val']['flip']:.5f}, pre-fit "
+              f"{results['init']['val']['flip']:.5f}, **fine-tuned {results['trained']['val']['flip']:.5f}**. "
+              f"1x check (the 1x fits as line_oracle's lens line, vs its 5x fits, within {DELTA_COMA:g}): "
+              f"**{check}** (" + " / ".join(f"{check_sum[b]['flip']:.4f} vs {five[b]['flip']:.4f}"
+                                            for b in ("centre", "mid", "edge")) + ").\n\n"
+              "## Lines at the held-out test sources\n\n"
+              f"Width sigma (px) and |offset - fit's| (px) at d = {', '.join(f'{d:g}' for d in PREFIT_D)} px, "
+              "and the width slope ln sigma(48) - ln sigma(12); medians.\n\n"
+              "| bin | lines | sigma | offset error | slope |\n|---|---|---|---|---|\n"
+              + "\n".join(lines_md(b) for b in ("centre", "mid", "edge")) + "\n\n"
+              f"Design and predictions: decision log 2026-12-05 (LineMLP pre-fit row)"
+              + (", 2026-12-06 (wider LineMLP row)" if wide else "") + ". ray_bright frozen; "
+              f"LineMLP ({args.line_hidden} hidden) pre-fitted on {len(targets)} training PSFs ({steps} steps, "
+              f"lr {PREFIT_LR:g}), "
+              f"then LineMLP and the curve fine-tuned, {args.steps} steps, lr {args.lr:g}, seed {args.seed}, "
+              f"{seconds:.0f} s.\n")
+    (out_dir["report"] / f"{name}.md").write_text(report, encoding="utf-8")
+    print("\n" + report)
+
+
+# ------------------------------------------------ a splat line per colour channel (2026-12-06)
+RGB_START = "train_splat_prefit_w32_lr0.001"   # the current best's splat model (radial_glow's start)
+RGB_TARGETS = "rgb_targets.npz"                 # stage 0's per-channel lines (rgb_targets.py)
+RGB_SPREAD_D = 32.0                             # px along the ray: the held-out check's B - R offset
+RGB_FIELD_MIN = 0.3                             # |field_dir . n_k| above which B - R is read signed
+RGB_CONTROL_TOL = 1e-5
+
+
+def signed_spread(lines, positions, shape):
+    """The channels' B - R offset (px) at RGB_SPREAD_D of lines (S, RAYS, 3, 4), signed by the
+    field direction across each ray, (B - R) sign(field_dir . n_k), n_k = (-sin, cos) of ray k's
+    angle k pi / 7 (glare.slang RAY_DIRS; ceiling.xs_geometry's d): {bin: median over the rays
+    with |field_dir . n_k| > RGB_FIELD_MIN} (stage 0 amendment, decision log 2026-12-06)."""
+    h, w = shape[:2]
+    pos = np.asarray(positions, np.float64)
+    f = pos + 0.5 - np.array([w / 2, h / 2])
+    f /= np.maximum(np.linalg.norm(f, axis=1, keepdims=True), 1e-9)
+    a = np.arange(lines.shape[1]) * np.pi / 7
+    fn = f @ np.stack([-np.sin(a), np.cos(a)])                       # (S, RAYS)
+    mu = lines[..., 0] + lines[..., 1] * RGB_SPREAD_D / 16.0         # (S, RAYS, 3)
+    spread = (mu[..., 2] - mu[..., 0]) * np.sign(fn)
+    H = np.array([tp.field_height(x, y, w, h) for x, y in positions])
+    out = {}
+    for name, lo_, hi in tp.BINS:
+        m = ((H >= lo_) & (H < hi))[:, None] & (np.abs(fn) > RGB_FIELD_MIN)
+        out[name] = float(np.median(spread[m])) if m.any() else float("nan")
+    return out
+
+
+def rgb_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir, rng):
+    """--prefit-lines --line-rgb (decision log 2026-12-06, splat line per colour channel row,
+    stage 2): LineRGBMLP copied from RGB_START's LineMLPWide (every channel the grey line), pre-fitted
+    to stage 0's per-channel targets (PREFIT_STEPS_WIDE steps), then LineRGBMLP and the curve
+    fine-tuned as the 32-wide run. Control: the copied init reproduces RGB_START to
+    RGB_CONTROL_TOL. Held out: the lines per channel against per-channel fits of the test PSFs,
+    and the channels' field-signed B - R offset. Writes train_splat_prefit_w32_rgb{tag}{_eval.json,
+    _params.npy, .md} and the pre-fit alone as ..._init."""
+    import line_oracle as lo
+    import rgb_targets as rt
+    tag = f"_lr{args.lr:g}" + (f"_seed{args.seed}" if args.seed else "")
+    name = f"train_splat_prefit_w32_rgb{tag}"
+    start = torch.from_numpy(np.load(out_dir["fits"] / f"{RGB_START}_params.npy")).cuda()
+    base, line_s, curve_s, _ = split_splat(module, start, off)
+    line_c = rgb_from_grey(module, line_s)
+    train_pos = [tuple(int(v) for v in p) for p in bank["pos_px"][bank["split"] == "train"]]
+    with np.load(out_dir["eval"] / RGB_TARGETS) as z:
+        assert [tuple(int(v) for v in p) for p in z["pos_px"]] == train_pos, "stage 0's sources differ"
+        targets, targets_grey = z["targets"], z["targets_grey"]                # (S, RAYS, 3, 4), (S, RAYS, 4)
+    test_pos = scored["test"][2]
+    test_bank_pos = [tuple(int(v) for v in p) for p in bank["pos_px"][bank["split"] == "test"]]
+    assert test_bank_pos == [tuple(int(v) for v in p) for p in test_pos], "test sources out of order"
+    t0 = time.perf_counter()
+    with ProcessPoolExecutor() as pool:
+        fitted = list(pool.map(rt.fit_psf, bank["psf"][bank["split"] == "test"]))
+    test_fits = np.stack([[[lo.splat_form(r[1][k, c]) for c in range(3)] for k in range(r[1].shape[0])]
+                          for r in fitted])                                      # (S, RAYS, 3, 4)
+    print(f"per-channel lines fitted on {len(test_fits)} test PSFs ({time.perf_counter() - t0:.0f} s)",
+          flush=True)
+
+    prefit_log = []
+    line_p = prefit_lines(module, line_c, train_pos, targets, shape, prefit_log, PREFIT_STEPS_WIDE)
+    with torch.no_grad():
+        grey_test = line_targets(module, line_s, test_pos, shape).cpu().numpy()        # (S, RAYS, 4)
+        copy_test = line_targets(module, line_c, test_pos, shape).cpu().numpy()        # (S, RAYS, 3, 4)
+        copy_err = float(np.abs(copy_test - grey_test[:, :, None]).max())
+        assert copy_err <= RGB_CONTROL_TOL, f"the copied init isn't the grey line: {copy_err:.2e}"
+        # the grey line's pre-fit loss against stage 0's grey targets: where the 32-wide sits on
+        # these targets, against which the per-channel pre-fit's last loss is read
+        grey_train = line_targets(module, line_s, train_pos, shape)
+        mu, ls = line_curves(grey_train)
+        mu_t, ls_t = (torch.tensor(x, dtype=torch.float32, device="cuda") for x in line_curves(targets_grey))
+        grey_loss = {"mu": (((mu - mu_t) / PREFIT_MU_PX) ** 2).mean().item(),
+                     "ln_sigma": (((ls - ls_t) / PREFIT_LNSIGMA) ** 2).mean().item()}
+        prefit_test = line_targets(module, line_p, test_pos, shape).cpu().numpy()
+    print(f"copied init vs the grey line: max |diff| {copy_err:.1e}; the grey line on stage 0's grey "
+          f"targets: offset {grey_loss['mu']:.4f}  ln width {grey_loss['ln_sigma']:.4f}", flush=True)
+
+    data = HostFrames(module, [tp.render(bank, sel, shape) for sel in frames], args.mips)
+    val_img, val_ref, _ = scored["val"]
+    val_data = HostFrames(module, [(val_img, val_ref)], args.mips)
+    line_t, curve_t, curve_log, seconds = train(module, data, val_data, base, line_p, off, args, rng, curve_s)
+    with torch.no_grad():
+        tuned_test = line_targets(module, line_t, test_pos, shape).cpu().numpy()
+    np.save(out_dir["fits"] / f"{name}_init_params.npy", torch.cat([base, line_p, curve_s]).cpu().numpy())
+    np.save(out_dir["fits"] / f"{name}_params.npy", torch.cat([base, line_t, curve_t]).cpu().numpy())
+
+    lines_at = {"current": np.repeat(grey_test[:, :, None], 3, 2), "pre-fit": prefit_test,
+                "fine-tuned": tuned_test}
+    held_out = {ch: line_table(module, {n: v[:, :, c] for n, v in lines_at.items()}, test_fits[:, :, c],
+                               test_pos, shape) for c, ch in enumerate("RGB")}
+    spread = {n: signed_spread(v, test_pos, shape) for n, v in (("lens", test_fits), ("pre-fit", prefit_test),
+                                                               ("fine-tuned", tuned_test))}
+    lens_e, model_e = spread["lens"]["edge"], spread["fine-tuned"]["edge"]
+    spread_check = bool(np.sign(model_e) == np.sign(lens_e) and abs(model_e - lens_e) <= 0.5 * abs(lens_e))
+    print(f"held-out edge B - R at {RGB_SPREAD_D:g} px (field-signed): lens {lens_e:+.3f}, pre-fit "
+          f"{spread['pre-fit']['edge']:+.3f}, fine-tuned {model_e:+.3f}: {spread_check}", flush=True)
+
+    current = json.loads((out_dir["eval"] / f"{RGB_START}_eval.json").read_text())["results"]["trained"]
+    results = {}
+    for which, ln, cv in (("copied", line_c, curve_s), ("init", line_p, curve_s), ("trained", line_t, curve_t)):
+        records, n = score(module, base, ln, off, scored["test"], size, ppd, args.mips, curve=cv)
+        val_records, _ = score(module, base, ln, off, scored["val"], size, ppd, args.mips, curve=cv)
+        results[which] = {"summary": tp.summarize(records), "records": records, "sources": n,
+                          "val": {"flip": float(np.mean([r["flip"] for r in val_records])),
+                                  "records": val_records}}
+        s = results[which]["summary"]
+        print(f"{which}: val {results[which]['val']['flip']:.5f}  test {s['centre']['flip']:.4f} / "
+              f"{s['mid']['flip']:.4f} / {s['edge']['flip']:.4f}", flush=True)
+    bins = ("centre", "mid", "edge")
+    cp = results["copied"]
+    control = (abs(cp["val"]["flip"] - current["val"]["flip"]) <= RGB_CONTROL_TOL
+               and all(abs(cp["summary"][b]["flip"] - current["summary"][b]["flip"]) <= RGB_CONTROL_TOL
+                       for b in bins))
+    tr = results["trained"]
+    reading = {"control": control, "copy_max_diff": copy_err, "held_out_spread": spread_check,
+               "val_gain_vs_start": current["val"]["flip"] - tr["val"]["flip"],
+               "test_gain_vs_start": {b: current["summary"][b]["flip"] - tr["summary"][b]["flip"] for b in bins}}
+    print(f"control (the copied init reproduces {RGB_START} to {RGB_CONTROL_TOL:g}): {control}", flush=True)
+
+    common = {"environment": environment(module.device), "args": vars(args), "start": RGB_START,
+              "offsets": off._asdict(), "line_param_count": line_c.numel(),
+              "prefit": {"steps": PREFIT_STEPS_WIDE, "lr": PREFIT_LR, "d": PREFIT_D,
+                         "scales": [PREFIT_MU_PX, PREFIT_LNSIGMA], "log": prefit_log,
+                         "grey_line_on_grey_targets": grey_loss},
+              "held_out_lines": held_out, "held_out_spread": spread, "spread_d_px": RGB_SPREAD_D,
+              "field_min": RGB_FIELD_MIN, "delta_coma": DELTA_COMA, "reading": reading,
+              "current": {"summary": current["summary"], "val_flip": current["val"]["flip"]}}
+    (out_dir["eval"] / f"{name}_init_eval.json").write_text(json.dumps(
+        {**common, "note": "the pre-fit alone; 'trained' holds its scores, for train_glow --splat-base",
+         "results": {"trained": results["init"]}}, indent=2))
+    (out_dir["eval"] / f"{name}_eval.json").write_text(json.dumps(
+        {**common, "seconds": seconds, "curve": curve_log, "results": results}, indent=2))
+
+    def lines_md(ch, b):
+        return "\n".join(f"| {b} | {ch} | {n} | " + " / ".join(f"{s:.3f}" for s in v[b]["sigma"]) + " | "
+                         + " / ".join(f"{e:.3f}" for e in v[b]["mu_err"]) + f" | {v[b]['slope']:+.3f} |"
+                         for n, v in held_out[ch].items())
+    rows = [(f"current best's splat model ({RGB_START})", current["summary"]),
+            ("copied init (control)", cp["summary"]), ("pre-fit only", results["init"]["summary"]),
+            ("**pre-fit + fine-tuned**", tr["summary"])]
+    last = prefit_log[-1]
+    report = (f"# Phase 2, ray splats: a splat line per colour channel, stage 2 ({args.run})\n\n"
+              f"{tp.table(rows)}\n\n"
+              f"Validation frame mean FLIP: current {current['val']['flip']:.5f}, copied "
+              f"{cp['val']['flip']:.5f}, pre-fit {results['init']['val']['flip']:.5f}, **fine-tuned "
+              f"{tr['val']['flip']:.5f}** (gain {reading['val_gain_vs_start']:+.5f}; delta_coma {DELTA_COMA:g}). "
+              f"Control (the copied init reproduces {RGB_START} to {RGB_CONTROL_TOL:g}): **{control}** "
+              f"(lines: max |diff| {copy_err:.1e}). No glow: the rule is read at stage 4, after the glow "
+              f"refit (stage 3).\n\n"
+              f"Pre-fit: last loss offset {last['mu']:.4f} / ln width {last['ln_sigma']:.4f} (per channel "
+              f"targets); the grey line on stage 0's grey targets {grey_loss['mu']:.4f} / "
+              f"{grey_loss['ln_sigma']:.4f}.\n\n"
+              "## Channels' spread at the held-out test sources\n\n"
+              f"B - R offset (px) at {RGB_SPREAD_D:g} px, signed by the field direction across the ray "
+              f"(rays with |field_dir . n_k| > {RGB_FIELD_MIN:g}); medians.\n\n"
+              "| lines | centre | mid | edge |\n|---|---|---|---|\n"
+              + "\n".join(f"| {n} | " + " | ".join(f"{v[b]:+.3f}" for b in bins) + " |" for n, v in spread.items())
+              + f"\n\nHeld-out check (edge: the lens's sign, within 50 % of its median): **{spread_check}**.\n\n"
+              "## Lines per channel at the held-out test sources\n\n"
+              f"Width sigma (px) and |offset - the channel's fit| (px) at d = "
+              f"{', '.join(f'{d:g}' for d in PREFIT_D)} px, and the width slope ln sigma(48) - ln sigma(12); "
+              "medians. 'current' is the grey line, against each channel's fit.\n\n"
+              "| bin | channel | lines | sigma | offset error | slope |\n|---|---|---|---|---|---|\n"
+              + "\n".join(lines_md(ch, b) for b in bins for ch in "RGB") + "\n\n"
+              f"Design and predictions: decision log 2026-12-06 (splat line per colour channel row). "
+              f"ray_bright frozen; LineRGBMLP copied from {RGB_START}'s LineMLPWide, pre-fitted on "
+              f"{len(targets)} training PSFs ({PREFIT_STEPS_WIDE} steps, lr {PREFIT_LR:g}), then LineRGBMLP "
+              f"and the curve fine-tuned, {args.steps} steps, lr {args.lr:g}, seed {args.seed}, {seconds:.0f} s.\n")
+    (out_dir["report"] / f"{name}.md").write_text(report, encoding="utf-8")
+    print("\n" + report)
+
+
 # ------------------------------------------------------------------------------------ views
-BASE_VIEWS = ("blend", "blend_rgb", "tent_rgb", "wide_rgb", "spike_mix", "spike_mix_rgb", "cross",
+BASE_VIEWS =("blend", "blend_rgb", "tent_rgb", "wide_rgb", "spike_mix", "spike_mix_rgb", "cross",
               "bright")   # ray_bright's frozen maps, copied from its views (the splat changes none)
 
 
@@ -582,6 +1017,16 @@ def main():
     ap.add_argument("--curve", action="store_true",
                     help="the smooth along-ray curve trained with LineMLP (decision log 2026-12-04); "
                          "--steps 0 scores the start (the S2 control)")
+    ap.add_argument("--prefit-lines", action="store_true",
+                    help="LineMLP pre-fitted to the lens's lines on the training PSFs, then fine-tuned "
+                         "with the curve (decision log 2026-12-05, LineMLP pre-fit row)")
+    ap.add_argument("--line-hidden", type=int, default=8,
+                    help="--prefit-lines: LineMLP's hidden width, 8 (LineMLP) or 32 (LineMLPWide; "
+                         "decision log 2026-12-06)")
+    ap.add_argument("--line-rgb", action="store_true",
+                    help="--prefit-lines: a line per colour channel (LineRGBMLP) copied from the "
+                         "32-wide run, pre-fitted to rgb_targets.py's lines (decision log 2026-12-06, "
+                         "splat line per colour channel row)")
     ap.add_argument("--steps", type=int, default=BASE_ARGS["steps"])
     ap.add_argument("--lr", type=float, default=BASE_ARGS["lr"])
     ap.add_argument("--seed", type=int, default=BASE_ARGS["seed"])
@@ -622,6 +1067,12 @@ def main():
         return
     if args.views:
         views_run(module, args, off, scored, out_dir)
+        return
+    if args.prefit_lines and args.line_rgb:
+        rgb_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir, rng)
+        return
+    if args.prefit_lines:
+        prefit_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir, rng)
         return
     if args.curve:
         curve_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir, rng)

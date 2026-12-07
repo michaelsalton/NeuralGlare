@@ -141,10 +141,13 @@ def core_mlp(module):
     return net
 
 
-def line_mlp(module):
+def line_mlp(module, wide=False, rgb=False):
     """LineMLP's shape (glare.slang, analytic ray splats; decision log 2026-11-30), read as
-    level_mlp(). Its parameters follow BrightMLP's."""
-    v = module.line_mlp_sizes()
+    level_mlp(). Its parameters follow BrightMLP's. wide: LineMLPWide's (research only, decision
+    log 2026-12-06). rgb: LineRGBMLP's, a line per colour channel (research only, decision log
+    2026-12-06, splat line per colour channel row)."""
+    v = (module.line_mlp_rgb_sizes() if rgb else module.line_mlp_wide_sizes() if wide
+         else module.line_mlp_sizes())
     net = LevelMLP(int(v.x), int(v.y), int(v.z), int(v.w))
     assert net.param_count == (net.inputs * net.hidden + net.hidden) + (
         net.hidden * net.outputs + net.outputs), f"PARAM_COUNT isn't mlp.slang's layout: {net}"

@@ -66,6 +66,149 @@ def test_sizes(module):
 
 @needs_cuda
 @pytest.mark.parametrize("ray", [0, 1, 4, 9])
+def test_wide_line_mlp_matches_numpy(module, ray):
+    """line_params_wide_pass is mlp.slang's MLP<3, 32, 4> (leaky ReLU 0.01) on (e.v, n.v, family)
+    (decision log 2026-12-06, wider LineMLP row)."""
+    v = module.line_mlp_wide_sizes()
+    n_in, hidden, n_out, count = int(v.x), int(v.y), int(v.z), int(v.w)
+    assert (n_in, hidden, n_out) == (3, 32, 4)
+    rng = np.random.default_rng(ray)
+    p = rng.normal(0.0, 0.5, count).astype(np.float32)
+    field = rng.uniform(-1.0, 1.0, (16, 2)).astype(np.float32)
+    o = n_in * hidden + hidden
+    w1, b1 = p[:n_in * hidden].reshape(hidden, n_in), p[n_in * hidden:o]
+    w2, b2 = p[o:o + hidden * n_out].reshape(n_out, hidden), p[o + hidden * n_out:]
+    a = ray * np.pi / 7                                              # glare.slang RAY_DIRS
+    e, n = np.array([np.cos(a), np.sin(a)]), np.array([-np.sin(a), np.cos(a)])
+    x = np.stack([field @ e, field @ n, np.full(16, 1.0 if ray % 2 == 0 else -1.0)], 1)
+    h = x @ w1.T + b1
+    want = np.where(h > 0, h, 0.01 * h) @ w2.T + b2
+    got = module.line_params_wide_pass(v=torch.from_numpy(field).cuda(), params=torch.from_numpy(p).cuda(),
+                                       offset=0, ray=ray)
+    np.testing.assert_allclose(got.cpu().numpy(), want, rtol=1e-5, atol=1e-5)
+
+
+def numpy_line_mlp(p, field, ray, n_in, hidden, n_out):
+    """mlp.slang's MLP<n_in, hidden, n_out> (leaky ReLU 0.01) on (e.v, n.v, family), flat params
+    laid out w1 (hidden x n_in), b1, w2 (n_out x hidden), b2."""
+    o = n_in * hidden + hidden
+    w1, b1 = p[:n_in * hidden].reshape(hidden, n_in), p[n_in * hidden:o]
+    w2, b2 = p[o:o + hidden * n_out].reshape(n_out, hidden), p[o + hidden * n_out:]
+    a = ray * np.pi / 7                                              # glare.slang RAY_DIRS
+    e, n = np.array([np.cos(a), np.sin(a)]), np.array([-np.sin(a), np.cos(a)])
+    x = np.stack([field @ e, field @ n, np.full(len(field), 1.0 if ray % 2 == 0 else -1.0)], 1)
+    h = x @ w1.T + b1
+    return np.where(h > 0, h, 0.01 * h) @ w2.T + b2
+
+
+def rgb_from_grey(p, n_in, hidden):
+    """LineRGBMLP params from LineMLPWide params p: the hidden layer copied, the output rows and
+    biases repeated per channel (channel-major), so every channel starts as the grey line
+    (decision log 2026-12-06, splat line per colour channel row: the init)."""
+    o = n_in * hidden + hidden
+    w2, b2 = p[o:o + hidden * 4].reshape(4, hidden), p[o + hidden * 4:]
+    return np.concatenate([p[:o], np.tile(w2, (3, 1)).ravel(), np.tile(b2, 3)]).astype(np.float32)
+
+
+def rgb_line(module, field, p, ray, channel):
+    """line_params_rgb_pass with params that require grad (the entry point's first call must be
+    differentiable)."""
+    t = torch.from_numpy(np.ascontiguousarray(p)).cuda().requires_grad_(True)
+    return module.line_params_rgb_pass(v=torch.from_numpy(field).cuda(), params=t, offset=0, ray=ray,
+                                       channel=channel)
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [0, 1, 4, 9])
+def test_rgb_line_mlp_matches_numpy(module, ray):
+    """line_params_rgb_pass is MLP<3, 32, 12>, channel c reading outputs 4c .. 4c + 3."""
+    v = module.line_mlp_rgb_sizes()
+    n_in, hidden, n_out, count = int(v.x), int(v.y), int(v.z), int(v.w)
+    assert (n_in, hidden, n_out) == (3, 32, 12)
+    assert count == n_in * hidden + hidden + hidden * n_out + n_out
+    rng = np.random.default_rng(10 + ray)
+    p = rng.normal(0.0, 0.5, count).astype(np.float32)
+    field = rng.uniform(-1.0, 1.0, (16, 2)).astype(np.float32)
+    want = numpy_line_mlp(p, field, ray, n_in, hidden, n_out)
+    for c in range(3):
+        got = rgb_line(module, field, p, ray, c).detach().cpu().numpy()
+        np.testing.assert_allclose(got, want[:, 4 * c:4 * c + 4], rtol=1e-5, atol=1e-5)
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [0, 5, 13])
+def test_rgb_init_copy_reproduces_grey(module, ray):
+    """The init (rgb_from_grey) gives every channel LineMLPWide's line: stage 2 starts at the
+    current best."""
+    v = module.line_mlp_wide_sizes()
+    n_in, hidden, count = int(v.x), int(v.y), int(v.w)
+    rng = np.random.default_rng(20 + ray)
+    p = rng.normal(0.0, 0.5, count).astype(np.float32)
+    field = rng.uniform(-1.0, 1.0, (64, 2)).astype(np.float32)
+    grey = module.line_params_wide_pass(v=torch.from_numpy(field).cuda(),
+                                        params=torch.from_numpy(p).cuda(), offset=0, ray=ray)
+    q = rgb_from_grey(p, n_in, hidden)
+    assert q.size == int(module.line_mlp_rgb_sizes().w)
+    for c in range(3):
+        got = rgb_line(module, field, q, ray, c).detach().cpu().numpy()
+        np.testing.assert_allclose(got, grey.cpu().numpy(), rtol=1e-6, atol=1e-6)
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [0, 2, 7])
+def test_rgb_lines_keep_each_channels_light(module, ray):
+    """Three channels' lines (each its own offset and width, drawn with splat_line_w_pass) carry
+    the same light, the flat curve's 1: moving or widening a channel's line moves its light, never
+    makes any. Exact across the ray (the cell-integrated Gaussian), so 1e-3 on an axis-aligned ray;
+    on a diagonal one, pixels sample the curve at their centres along the ray (as
+    test_line_carries_its_streak_rays_light), up to 1.6 % with a flat curve: 2 %."""
+    off = window()
+    w = torch.full((*off.shape[:2], 2), 1.0 / 64, device="cuda")      # a flat along-ray curve
+    ow = torch.cat([off, w], -1).contiguous()
+    lps = [LP, (-0.4, 0.5, float(np.log(0.7)), 0.2), (1.1, -0.3, float(np.log(1.3)), -0.1)]
+    total = []
+    for lp in lps:
+        t = torch.tensor(lp, dtype=torch.float32, device="cuda").expand(*off.shape[:2], 4).contiguous()
+        v = module.splat_line_w_pass(ow=ow.clone().requires_grad_(True), ray=ray, lp=t.requires_grad_(True))
+        total.append(v.sum().item())
+    assert total == pytest.approx([1.0] * 3, rel=1e-3 if ray % 7 == 0 else 0.02)
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [0, 3])
+def test_rgb_line_params_gradient_matches_finite_difference(module, ray):
+    """line_params_rgb_pass's backward: d/dparams against central differences, per channel, on a
+    hidden weight (shared by the channels) and on output rows (each channel's own)."""
+    v = module.line_mlp_rgb_sizes()
+    n_in, hidden, count = int(v.x), int(v.y), int(v.w)
+    rng = np.random.default_rng(30 + ray)
+    p = rng.normal(0.0, 0.5, count).astype(np.float32)
+    field = torch.from_numpy(rng.uniform(-1.0, 1.0, (32, 2)).astype(np.float32)).cuda()
+    weight = torch.linspace(0.5, 1.5, 32 * 4, device="cuda").reshape(32, 4)
+    o = n_in * hidden + hidden
+    for c in range(3):
+        def f(t, c=c):
+            return (module.line_params_rgb_pass(v=field, params=t, offset=0, ray=ray, channel=c)
+                    * weight).sum()
+
+        t = torch.from_numpy(p).cuda().requires_grad_(True)
+        f(t).backward()
+        g = t.grad.cpu().numpy()
+        own = o + 4 * c * hidden                                       # channel c's first w2 row
+        other = o + 4 * ((c + 1) % 3) * hidden
+        assert np.all(g[other:other + 4 * hidden] == 0), "another channel's rows got a gradient"
+        h = 1e-2
+        with torch.no_grad():
+            for i in (1, n_in * hidden + 2, own, own + hidden + 5, count - 12 + 4 * c + 3):
+                e = torch.zeros(count, device="cuda")
+                e[i] = h
+                pt = torch.from_numpy(p).cuda()
+                fd = (f(pt + e) - f(pt - e)) / (2 * h)
+                assert np.isclose(g[i], fd.item(), rtol=2e-2, atol=1e-4), (c, i)
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [0, 1, 4, 9])
 def test_line_carries_its_streak_rays_light(module, ray):
     v, _, _ = line(module, ray)
     assert v.sum().item() == pytest.approx(1.0, abs=0.01)   # the streak's weights sum to 1

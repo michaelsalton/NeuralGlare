@@ -24,6 +24,10 @@ Writes outputs/03_train_network/<run>/<study>/report/views/:
     10_glow_vs_H.png      the glow's learned share, theta and outward / inward per test source
     11_splat_along.png    ray splat runs (train_splat.py --views): the splat's along-ray weight
                           W(d) per ray family, stepped, S2, trained and the lens's own profile
+    12_core_split_vs_H.png the full-resolution level's core shoulder against field height:
+                          tent / (tent + binomial) per channel, from figure 8's maps binned by H,
+                          with the lens-best split of the core width oracle (decision log
+                          2026-12-06, core split measurement row)
 
 Efficiency studies (EFFICIENCY; docs/todo/26-11-23_Efficiency-Improvment.md) compare one trained
 model's engine variants, not architectures: their runs share weights, so figures 5-8 would
@@ -134,6 +138,12 @@ STUDY_RUNS = {
         ("radial_glow", "train_glow_lr0.001", "ray_bright + glow"),
         ("ray_splat", "train_splat_curve_lr0.001", "splats (current best)"),
         ("radial_glow", "train_glow_onsplat_lr0.001", "splats + glow retrained"),
+    ],
+    "wide_line": [                      # decision log 2026-12-06: LineMLP 32 hidden, pre-fitted
+        ("ray_bright", "_bright_abs_fitted_lr0.001_ee0.02_mips1", "ray_bright"),
+        ("radial_glow", "train_glow_onsplat_lr0.001", "LineMLP 8 + glow (previous best)"),
+        ("radial_glow", "train_glow_on_train_splat_prefit_w32_lr0.001_lr0.001",
+         "LineMLP 32 + glow (current best)"),
     ],
     "efficiency": [                     # 2026-11-24: ray_bright's engine variants, one set of weights
         ("ray_bright", "_bright_abs_fitted_lr0.001_ee0.02_mips1",
@@ -594,6 +604,80 @@ def fig_glow_vs_h(runs, path):
         plt.close(fig)
 
 
+FRAME = (1920, 1080)                # 12_core_split_vs_H: the point-grid frame (w, h) the maps
+                                    # cover, checked against each run's saved view sources
+SPLIT_BINS = 12                     # 12_core_split_vs_H: field-height bins over [0, 1]
+
+
+def grid_field_height(shape):
+    """Field height H (glare.slang field_offset) at each point of save_views' screen grid:
+    uv = linspace(0, 1) per axis, H = |(uv - 0.5) FRAME| / |0.5 FRAME|."""
+    v, u = np.meshgrid(np.linspace(0, 1, shape[0]), np.linspace(0, 1, shape[1]), indexing="ij")
+    size = np.array(FRAME, np.float64)
+    p = np.stack([u - 0.5, v - 0.5], -1) * size
+    return np.linalg.norm(p, axis=-1) / np.linalg.norm(0.5 * size)
+
+
+def fig_core_split(runs, lens_table, path):
+    """The full-resolution level's core shoulder against field height, one row per run, R, G, B:
+    tent / (tent + binomial) from figure 8's saved maps, binned by H (line: mean, band: min-max
+    over the bin's grid points, i.e. over directions). The own-mip delta tap isn't saved with the
+    views, so the delta is left out (the trained levels give it <= 0.01). Dots: the lens-best
+    split (core width oracle curve_table), renormalised the same way. Runs without the maps leave
+    their row empty."""
+    shown = [r for r in runs if "tent_rgb" in r["views"] and "wide_rgb" in r["views"]]
+    if not shown:
+        return
+    for r in shown:                         # FRAME must be the frame the sources were saved on
+        pos, hs = r["views"]["pos"], r["views"]["h"]
+        size = np.array(FRAME, np.float64)
+        h_check = np.linalg.norm(pos + 0.5 - 0.5 * size, axis=-1) / np.linalg.norm(0.5 * size)
+        assert np.allclose(h_check, hs, atol=1e-3), f"{r['label']}: frame isn't {FRAME}"
+    fig, axes = plt.subplots(len(shown), 3, figsize=(11, 2.6 * len(shown) + 0.6),
+                             sharex=True, sharey=True, squeeze=False)
+    fig.suptitle("Full-resolution core shoulder vs field height: tent / (tent + binomial)\n"
+                 "line: model mean over directions, band: min-max; dots: lens best", fontsize=10)
+    edges = np.linspace(0, 1, SPLIT_BINS + 1)
+    centres = 0.5 * (edges[1:] + edges[:-1])
+    for i, r in enumerate(shown):
+        tent, wide = r["views"]["tent_rgb"][-1], r["views"]["wide_rgb"][-1]   # (channel, row, col)
+        H = grid_field_height(tent.shape[1:]).ravel()
+        b = np.clip(np.digitize(H, edges) - 1, 0, SPLIT_BINS - 1)
+        full = np.bincount(b, minlength=SPLIT_BINS) > 0
+        for c in range(3):
+            ax = axes[i, c]
+            t = (tent[c] / (tent[c] + wide[c])).ravel()
+            stats = np.array([(t[b == k].mean(), t[b == k].min(), t[b == k].max())
+                              if full[k] else (np.nan,) * 3 for k in range(SPLIT_BINS)])
+            ax.fill_between(centres, stats[:, 1], stats[:, 2], color=SERIES[2], alpha=0.25, lw=0)
+            ax.plot(centres, stats[:, 0], color=SERIES[2], lw=1.8, label="model")
+            if lens_table:
+                hl = np.array([float(h) for h in lens_table])
+                fit = np.array([lens_table[h]["fitted"][c] for h in lens_table])   # (H, tap)
+                with np.errstate(invalid="ignore"):
+                    lens = fit[:, 1] / (fit[:, 1] + fit[:, 2])
+                ax.plot(hl, lens, "o--", color=INK, ms=4, lw=1, label="lens best")
+            ax.set_ylim(-0.02, 1.02)
+            ax.grid(True, color=GRID, lw=0.6)
+            for side in ("top", "right"):
+                ax.spines[side].set_visible(False)
+            if i == 0:
+                ax.set_title("RGB"[c])
+            if i == len(shown) - 1:
+                ax.set_xlabel("field height H")
+        axes[i, 0].set_ylabel(textwrap.fill(r["label"], 18) + "\ntent share", fontsize=8)
+    axes[0, 0].legend(fontsize=7, frameon=False)
+    fig.tight_layout()
+    fig.savefig(path, dpi=110, bbox_inches="tight")
+    plt.close(fig)
+
+
+def load_lens_split(run):
+    """The core width oracle's lens-best split per H (curve_table), or None if it hasn't run."""
+    p = Path(run_dir(EXPERIMENT, run, "eval", "core_width")) / "core_oracle_eval.json"
+    return json.loads(p.read_text())["curve_table"] if p.exists() else None
+
+
 ALONG_FROM = 9                      # 11_splat_along: glare.slang SPLAT_CURVE_D0
 ALONG = (("stepped", "stepped (the streak's base-4 digits)", 0, "-"),
          ("s2", "S2: fitted to the lens, untrained", 1, "-"),
@@ -683,6 +767,7 @@ def main():
     fig_glow(runs, K, out / "9_glow.png")
     fig_glow_vs_h(runs, out / "10_glow_vs_H.png")
     fig_along(runs, out / "11_splat_along.png")
+    fig_core_split(runs, load_lens_split(args.run), out / "12_core_split_vs_H.png")
     print(f"wrote {out}")
 
 

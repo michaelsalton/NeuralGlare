@@ -506,7 +506,20 @@ public static const float SPLAT_HALF_WIDTH = 8.0;   // a line is cut to |c| < th
                                                     // engine's quad; 8 px > |mu| + 6 sigma at the
                                                     // lens's widest (sigma <= 0.8, |mu| <= ~1.1)
 
-public typealias LineMLP = MLP<3, 8, 4>;            // (e.v, n.v, family) at the source -> (a, b, a', b')
+public static const int LINE_HIDDEN = 8;
+public typealias LineMLP = MLP<3, LINE_HIDDEN, 4>;  // (e.v, n.v, family) at the source -> (a, b, a', b')
+// Research only (decision log 2026-12-06, wider LineMLP row): the same network 32 wide. Training
+// reaches it through train_glare.slang's line_params_wide_pass; the engines and every splat run
+// saved before 2026-12-06 use LineMLP.
+public static const int LINE_WIDE_HIDDEN = 32;
+public typealias LineMLPWide = MLP<3, LINE_WIDE_HIDDEN, 4>;
+// Research only (decision log 2026-12-06, splat line per colour channel row): LineMLPWide with a
+// line per colour channel, (a, b, a', b') for R, G, B, channel-major. Off axis each colour's ray
+// sits at its own position and width (lateral colour); each channel's line is splat_line_at with
+// its own parameters, so each channel keeps its light per ray. Training reaches it through
+// train_glare.slang's line_params_rgb_pass; no engine draws it yet.
+public static const int LINE_PARAMS = 4;            // (a, b, a', b')
+public typealias LineRGBMLP = MLP<3, LINE_WIDE_HIDDEN, LINE_PARAMS * CHANNELS>;
 
 float luminance_709(float3 c)
 {
@@ -590,15 +603,46 @@ public float along_weight_int<P : IParams>(P params, no_diff int profile, no_dif
     return w;
 }
 
+// The line networks' input for ray `ray` of a source at field vector v: (e.v, n.v, family).
+float[3] line_input(float2 v, int ray)
+{
+    float2 e = RAY_DIRS[ray];
+    float2 n = float2(-e.y, e.x);
+    float x[3] = { dot(e, v), dot(n, v), (ray % 2 == 0) ? 1.0 : -1.0 };
+    return x;
+}
+
+// The line parameters (a, b, a', b') of ray `ray` for a source at field vector v, from an
+// MLP<3, Hidden, 4> on (e.v, n.v, family) starting at `offset`.
+[Differentiable]
+public float[4] line_params_hidden<let Hidden : int, P : IParams>(no_diff float2 v, P params,
+                                                                 no_diff int offset, no_diff int ray)
+{
+    float x[3] = no_diff line_input(v, ray);
+    return MLP<3, Hidden, 4>.eval(params, offset, x);
+}
+
+// LineRGBMLP's line parameters (a, b, a', b') of colour channel `channel` (0 R, 1 G, 2 B) of ray
+// `ray` for a source at field vector v (decision log 2026-12-06, splat line per colour channel).
+[Differentiable]
+public float[LINE_PARAMS] line_params_rgb<P : IParams>(no_diff float2 v, P params, no_diff int offset,
+                                                       no_diff int ray, no_diff int channel)
+{
+    float x[3] = no_diff line_input(v, ray);
+    float o[LineRGBMLP.OUT_SIZE] = LineRGBMLP.eval(params, offset, x);
+    float lp[LINE_PARAMS];
+    [ForceUnroll]
+    for (int i = 0; i < LINE_PARAMS; ++i)
+        lp[i] = o[channel * LINE_PARAMS + i];
+    return lp;
+}
+
 // LineMLP's line parameters (a, b, a', b') of ray `ray` for a source at field vector v.
 [Differentiable]
 public float[4] line_params<P : IParams>(no_diff float2 v, P params, no_diff int offset,
                                          no_diff int ray)
 {
-    float2 e = RAY_DIRS[ray];
-    float2 n = float2(-e.y, e.x);
-    float x[3] = { dot(e, v), dot(n, v), (ray % 2 == 0) ? 1.0 : -1.0 };
-    return LineMLP.eval(params, offset, x);
+    return line_params_hidden<LINE_HIDDEN, P>(v, params, offset, ray);
 }
 
 // Whether ray `ray`'s line of a source reaches offset `off` = q - p at all: -1 < d < SPLAT_REACH

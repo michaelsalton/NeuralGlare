@@ -45,10 +45,10 @@ import ceiling as cl
 import train_glow as tg
 import train_points as tp  # puts 02_slang_plumbing on sys.path
 import train_splat as ts
-from train_levels import environment, line_mlp
+from train_levels import environment
 
 STUDY = "error_split"
-MODEL = ("radial_glow", "train_glow_onsplat_lr0.001")   # the current best (decision log 2026-12-05)
+MODEL = ("radial_glow", "train_glow_on_train_splat_prefit_w32_lr0.001_lr0.001")   # the current best (decision log 2026-12-06)
 RADII = (cl.ANNULUS_PX, 32.0, 63.0)                      # near / mid / corner split of rays and gaps
 DELTA_COMA = 2.18e-4
 
@@ -134,11 +134,8 @@ def model_output(module, run, img, ref):
                                     / f"{MODEL[1]}_params.npy")).cuda()
     n_levels = tp.level_count(tp.prepare(module, np.zeros(img.shape, np.float32), mips=1)[0])
     off = ts.offsets(module, n_levels)
-    n_line, n_glow = line_mlp(module).param_count, tg.glow_layout(module).param_count
-    base = full[:off.line].contiguous()
-    splat = (full[off.line:off.line + n_line].contiguous(),
-             full[off.line + n_line:full.numel() - n_glow].contiguous())
-    glow = full[full.numel() - n_glow:].contiguous()
+    base, line, curve, glow = ts.split_splat(module, full, off, tg.glow_layout(module).param_count)
+    splat = (line, curve)
     mips, src, ref_t = tp.prepare(module, img, ref, mips=1)
     frame = tg.frozen_parts(module, mips, src, ref_t, base, off, splat)
     with torch.no_grad():

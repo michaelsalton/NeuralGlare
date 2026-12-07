@@ -412,23 +412,27 @@ def hdri_scores(module, base, glows, off, splat, run, size, ppd, mips):
 
 def on_splat_run(module, args, tag, split, bank, shape, scored, size, ppd, off, out_dir, rng):
     """--on-splat (module docstring). Writes train_glow_onsplat<tag>{_eval.json, _params.npy, .md,
-    _views.npz}."""
-    name = f"train_glow_onsplat{tag}"
+    _views.npz}; with --splat-base X (a ray_splat run other than SPLAT_BASE's, e.g. the
+    LineMLP pre-fit's, decision log 2026-12-05), train_glow_on_X<tag>.*. --glow-start STUDY/TAG: the
+    run whose glow (its file's last glow-sized part) it starts from, instead of GLOW_START."""
+    splat_base = (SPLAT_BASE[0], args.splat_base or SPLAT_BASE[1])
+    name = (f"train_glow_onsplat{tag}" if splat_base == SPLAT_BASE
+            else f"train_glow_on_{splat_base[1]}{tag}")
     fits = lambda study: Path(run_dir(tp.EXPERIMENT, args.run, "fits", study))
     evals = lambda study: Path(run_dir(tp.EXPERIMENT, args.run, "eval", study))
-    full = torch.from_numpy(np.load(fits(SPLAT_BASE[0]) / f"{SPLAT_BASE[1]}_params.npy")).cuda()
+    full = torch.from_numpy(np.load(fits(splat_base[0]) / f"{splat_base[1]}_params.npy")).cuda()
     ray_bright = torch.from_numpy(np.load(fits(BASE[0]) / f"{BASE[1]}_params.npy")).cuda()
-    n_line = line_mlp(module).param_count
-    base = full[:off.line].contiguous()
+    base, line, curve, _ = ts.split_splat(module, full, off)
     assert torch.equal(base, ray_bright), "the splat model's base isn't ray_bright's"
-    splat = (full[off.line:off.line + n_line].contiguous(), full[off.line + n_line:].contiguous())
-    started = torch.from_numpy(np.load(fits(GLOW_START[0]) / f"{GLOW_START[1]}_params.npy")).cuda()
+    splat = (line, curve)
+    glow_start = tuple(args.glow_start.split("/")) if args.glow_start else GLOW_START
+    started = torch.from_numpy(np.load(fits(glow_start[0]) / f"{glow_start[1]}_params.npy")).cuda()
     assert torch.equal(started[:off.line], ray_bright), "the glow run's base isn't ray_bright's"
-    glow0 = started[off.line:].contiguous()
-    splat_eval = json.loads((evals(SPLAT_BASE[0]) / f"{SPLAT_BASE[1]}_eval.json").read_text())
+    glow0 = started[started.numel() - glow_layout(module).param_count:].contiguous()
+    splat_eval = json.loads((evals(splat_base[0]) / f"{splat_base[1]}_eval.json").read_text())
     splat_res = splat_eval["results"]["trained"]
-    glow_eval = json.loads((evals(GLOW_START[0]) / f"{GLOW_START[1]}_eval.json").read_text())
-    base_views = evals(SPLAT_BASE[0]) / f"{SPLAT_BASE[1]}_views.npz"
+    glow_eval = json.loads((evals(glow_start[0]) / f"{glow_start[1]}_eval.json").read_text())
+    base_views = evals(SPLAT_BASE[0]) / f"{SPLAT_BASE[1]}_views.npz"   # ray_bright's level maps only
 
     def parts(img, ref, positions=None):
         mips, src, ref_t = tp.prepare(module, img, ref, mips=args.mips)
@@ -480,15 +484,15 @@ def on_splat_run(module, args, tag, split, bank, shape, scored, size, ppd, off, 
                 "hdri_frame_change": hdri_change,
                 "kept": bool(control and val_gain >= DELTA_COMA and hdri_change <= DELTA_COMA)}
     (out_dir["eval"] / f"{name}_eval.json").write_text(json.dumps({
-        "environment": environment(module.device), "args": vars(args), "splat_base": SPLAT_BASE,
-        "glow_start": GLOW_START, "offsets": off._asdict(), "glow_offset": full.numel(),
+        "environment": environment(module.device), "args": vars(args), "splat_base": splat_base,
+        "glow_start": glow_start, "offsets": off._asdict(), "glow_offset": full.numel(),
         "glow_param_count": glow_layout(module).param_count, "seconds": seconds, "curve": curve,
         "splat_base_summary": splat_res["summary"], "splat_base_val_flip": splat_res["val"]["flip"],
         "glow_start_summary": glow_eval["results"]["trained"]["summary"],
         "decision": decision, "results": results}, indent=2))
 
     rows = [("splat model (glow share 0)", off_res["summary"]),
-            ("glow on ray_bright (" + GLOW_START[1] + ")", glow_eval["results"]["trained"]["summary"]),
+            ("glow start (" + glow_start[1] + ")", glow_eval["results"]["trained"]["summary"]),
             ("splat + glow as trained (init)", results["init"]["summary"]),
             ("**splat + glow retrained**", tr["summary"])]
     hd = ["| crop | H | frame: splat / init / trained | window: splat / init / trained |",
@@ -504,11 +508,11 @@ def on_splat_run(module, args, tag, split, bank, shape, scored, size, ppd, off, 
               f"Test point grid, medians over the 35 windows ({size} px). Validation frame mean FLIP: "
               f"splat model {off_res['val']['flip']:.5f}, init {results['init']['val']['flip']:.5f}, "
               f"**trained {tr['val']['flip']:.5f}** (gain {val_gain:+.5f}). Control (the glow's share "
-              f"at 0 reproduces {SPLAT_BASE[1]} to {CONTROL_TOL}): **{control}**.\n\n"
+              f"at 0 reproduces {splat_base[1]} to {CONTROL_TOL}): **{control}**.\n\n"
               f"## HDRI crops (FLIP, eps {HDRI_EPS:g})\n\n" + "\n".join(hd) + "\n\n"
               f"HDRI whole-frame change {hdri_change:+.5f}. Reading: {json.dumps(decision)}.\n\n"
               "Design and predictions: decision log 2026-12-05 (glow on the splat model row). "
-              f"{SPLAT_BASE[1]} frozen; the glow from {GLOW_START[1]}, {args.steps} steps, lr "
+              f"{splat_base[1]} frozen; the glow from {glow_start[1]}, {args.steps} steps, lr "
               f"{args.lr:g}, seed {args.seed}, {seconds:.0f} s.\n")
     (out_dir["report"] / f"{name}.md").write_text(report, encoding="utf-8")
     print("\n" + report)
@@ -522,6 +526,10 @@ def main():
     ap.add_argument("--seed", type=int, default=BASE_ARGS["seed"])
     ap.add_argument("--on-splat", action="store_true",
                     help="retrain the glow on top of the splat model (SPLAT_BASE), from GLOW_START")
+    ap.add_argument("--splat-base", default=None,
+                    help="--on-splat: the ray_splat run to freeze instead of SPLAT_BASE's")
+    ap.add_argument("--glow-start", default=None,
+                    help="--on-splat: STUDY/TAG of the run whose glow it starts from (default GLOW_START)")
     ap.add_argument("--views-only", action="store_true",
                     help="write views.py's crops from this run's saved weights, no training")
     args = ap.parse_args()

@@ -359,6 +359,20 @@ int4 line_mlp_sizes()
     return int4(LineMLP.IN_SIZE, LineMLP.HIDDEN_SIZE, LineMLP.OUT_SIZE, LineMLP.PARAM_COUNT);
 }
 
+// LineMLPWide's (inputs, hidden, outputs, PARAM_COUNT) (glare.slang; research only).
+int4 line_mlp_wide_sizes()
+{
+    return int4(LineMLPWide.IN_SIZE, LineMLPWide.HIDDEN_SIZE, LineMLPWide.OUT_SIZE,
+                LineMLPWide.PARAM_COUNT);
+}
+
+// LineRGBMLP's (inputs, hidden, outputs, PARAM_COUNT) (glare.slang; research only).
+int4 line_mlp_rgb_sizes()
+{
+    return int4(LineRGBMLP.IN_SIZE, LineRGBMLP.HIDDEN_SIZE, LineRGBMLP.OUT_SIZE,
+                LineRGBMLP.PARAM_COUNT);
+}
+
 // The splat's extent, so Python sizes a source's window from glare.slang: (SPLAT_REACH, the
 // half-width cut rounded up).
 int2 splat_sizes()
@@ -386,6 +400,26 @@ float4 line_params_pass(float2 v, DiffTensor<float, 1> params, int offset, int r
 {
     TensorParams p = { params };
     float lp[4] = line_params(v, p, offset, ray);
+    return float4(lp[0], lp[1], lp[2], lp[3]);
+}
+
+// As line_params_pass, with LineMLPWide (decision log 2026-12-06, wider LineMLP row).
+[Differentiable]
+float4 line_params_wide_pass(float2 v, DiffTensor<float, 1> params, int offset, int ray)
+{
+    TensorParams p = { params };
+    float lp[4] = line_params_hidden<LINE_WIDE_HIDDEN, TensorParams>(v, p, offset, ray);
+    return float4(lp[0], lp[1], lp[2], lp[3]);
+}
+
+// LineRGBMLP's (a, b, a', b') of colour channel `channel` for ray `ray` at field vectors v
+// (decision log 2026-12-06, splat line per colour channel row). Training draws each channel's line
+// with splat_line_w_pass and that channel's parameters, so no other pass changes.
+[Differentiable]
+float4 line_params_rgb_pass(float2 v, DiffTensor<float, 1> params, int offset, int ray, int channel)
+{
+    TensorParams p = { params };
+    float lp[LINE_PARAMS] = line_params_rgb(v, p, offset, ray, channel);
     return float4(lp[0], lp[1], lp[2], lp[3]);
 }
 
