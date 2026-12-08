@@ -52,6 +52,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "experiments" / "03_train_network"))
 import train_points as tp
 from train_levels import (  # on sys.path via train_points
+    LevelMLP,
     bright_mlp,
     environment,
     init_params,
@@ -171,14 +172,51 @@ def curve_table(module, params, profile, curve):
                                    profile=profile, curve=curve)
 
 
-def splat_families(module, sources, lines, gains, params, profile, shape, table=None, curve=None):
+def light_mlp(module):
+    """SplatLightMLP's shape (glare.slang, the splat light budget; research only, decision log
+    2026-12-07, a splat light budget design row), read as level_mlp()."""
+    v = module.splat_light_sizes()
+    net = LevelMLP(int(v.x), int(v.y), int(v.z), int(v.w))
+    assert net.param_count == (net.inputs * net.hidden + net.hidden) + (
+        net.hidden * net.outputs + net.outputs), f"PARAM_COUNT isn't mlp.slang's layout: {net}"
+    return net
+
+
+def light_init(module, base, off):
+    """SplatLightMLP's start: BrightMLP's hidden layer copied (same inputs, same width), output
+    weights and biases 0, so a_c = alpha = 0: f = 1 and no light added (tests/test_splat.py
+    test_zero_light_net_is_the_current_splat)."""
+    net, bright = light_mlp(module), bright_mlp(module)
+    assert (net.inputs, net.hidden) == (bright.inputs, bright.hidden), "SplatLightMLP isn't BrightMLP's width"
+    n = net.inputs * net.hidden + net.hidden
+    out = torch.cat([base[off.bright:off.bright + n].detach(),
+                     torch.zeros(net.hidden * net.outputs + net.outputs, device=base.device)]).contiguous()
+    assert out.numel() == net.param_count
+    return out
+
+
+def source_light(module, sources, light, shape):
+    """Each source's per-ray light factor parameters (a_R, a_G, a_B, alpha), (S, RAYS, 4), from
+    SplatLightMLP (`light`, its own buffer) at the source's field vector."""
+    h, w = shape[:2]
+    v = module.source_field(pixel=sources[:, :2].contiguous(), size=spy.int2(w, h))
+    return torch.stack([module.splat_light_pass(v=v, params=light, offset=0, ray=k)
+                        for k in range(spike_layout(module).rays)], 1)
+
+
+def splat_families(module, sources, lines, gains, params, profile, shape, table=None, curve=None, light=None):
     """The (even, odd) splat family sums (H, W, 3): every source's every ray, splat_line evaluated
     elementwise over a window around the source (one copy of the ray's line parameters per element,
     so gradients don't contend), weighted by the ray's gain and the source's light, and added into
     the frame by torch. params: the profile logits' buffer (read without gradient). table: the
     along-ray weights in place of the profile logits' (splat_line_table: 64 per family), or None.
     curve: the smooth curve's (b, g) per family (curve_table), trained: each element gets its own
-    copies of the two weights it joins (splat_line_w), gathered here at splat_d0."""
+    copies of the two weights it joins (splat_line_w), gathered here at splat_d0.
+    light: per-ray light factors (S, RAYS, 4) from source_light, or None (decision log 2026-12-07,
+    a splat light budget): each channel's along-ray weights times f_c(d) (splat_light_factor),
+    and the light that adds (splat_light_added, per ray and channel) subtracted inside the
+    family's sum at the source's own pixel, so every source keeps its light (up to the spike mix
+    weights' variation between the source pixel and the ray)."""
     pad = None
     if curve is not None:
         pad = torch.nn.functional.pad(curve_table(module, params, profile, curve), (1, 1))  # 0: d = -1
@@ -198,6 +236,7 @@ def splat_families(module, sources, lines, gains, params, profile, shape, table=
         return [f.reshape(h, w, 3) for f in fams]
     rgb = lines.dim() == 4          # (S, RAYS, 3, 4): a line per colour channel (LineRGBMLP)
     assert not rgb or pad is not None, "per-channel lines are drawn with the trained curve only"
+    assert light is None or rgb, "the light budget is drawn with per-channel lines only"
 
     def draw(k, lp, ow):
         lp = lp[:, None, None, :].expand(-1, off.shape[1], off.shape[2], -1).contiguous()
@@ -207,19 +246,45 @@ def splat_families(module, sources, lines, gains, params, profile, shape, table=
             return module.splat_line_pass(off=off, ray=k, lp=lp, params=params, profile=profile)  # (S, B, B)
         return module.splat_line_table_pass(off=off, ray=k, lp=lp, table=table)
 
+    if light is not None:
+        reach_d = pad.shape[1] - 2
+        d_all = torch.arange(reach_d, device=sources.device, dtype=torch.int32)[None].expand(n, -1).contiguous()
+        fam_of = [torch.full((n,), f, device=sources.device, dtype=torch.int32) for f in (0, 1)]
+        taken = [torch.zeros(n, 3, device=sources.device) for _ in range(2)]
+
+        def al_of(k, c):
+            return torch.stack([light[:, k, c], light[:, k, 3]], -1)                  # (S, 2): a_c, alpha
+
     for k in range(lines.shape[1]):
         ow = None
         if pad is not None:
             d0 = module.splat_d0_pass(off=off, ray=k).long()
-            wt = torch.stack([pad[k % 2][(d0 + j).clamp(0, pad.shape[1] - 1)] for j in (1, 2)], -1)
+            at = [(d0 + j).clamp(0, pad.shape[1] - 1) for j in (1, 2)]
+            wt = torch.stack([pad[k % 2][i] for i in at], -1)
             ow = torch.cat([off, wt], -1).contiguous()         # one tensor: fits the push constants
-        if rgb:     # each channel's own line, its own light (the same W_f and gain)
+        if light is not None:   # each channel's weights times its factor, gathered as the weights
+            v = []
+            for c in range(3):
+                al = al_of(k, c)
+                f = module.splat_light_factor_pass(al=al[:, None].expand(-1, reach_d, -1).contiguous(), d=d_all)
+                f = torch.nn.functional.pad(f, (1, 1), value=1.0)                    # as pad: 0 is d = -1
+                fw = torch.stack([torch.gather(f, 1, i.reshape(n, -1)).reshape(i.shape) for i in at], -1)
+                v.append(draw(k, lines[:, k, c], torch.cat([off, wt * fw], -1).contiguous()))
+                added = module.splat_light_added_pass(al=al.contiguous(), family=fam_of[k % 2], params=params,
+                                                      profile=profile, curve=curve)    # (S,)
+                taken[k % 2] = taken[k % 2] + torch.nn.functional.pad(
+                    (added * gains[:, k] * sources[:, 2 + c])[:, None], (c, 2 - c))
+            val = torch.stack(v, -1) * gains[:, k, None, None, None] * sources[:, None, None, 2:5]
+        elif rgb:   # each channel's own line, its own light (the same W_f and gain)
             v = torch.stack([draw(k, lines[:, k, c], ow) for c in range(3)], -1)        # (S, B, B, 3)
             val = v * gains[:, k, None, None, None] * sources[:, None, None, 2:5]
         else:
             v = draw(k, lines[:, k], ow)
             val = (v * gains[:, k, None, None])[..., None] * sources[:, None, None, 2:5]
         fams[k % 2] = fams[k % 2].index_add(0, index, val[inside])
+    if light is not None:       # the added light, paid for by the source's own pixel
+        at_source = sources[:, 1].long() * w + sources[:, 0].long()
+        fams = [fams[f].index_add(0, at_source, -taken[f]) for f in (0, 1)]
     return [f.reshape(h, w, 3) for f in fams]
 
 
@@ -242,14 +307,16 @@ def source_terms(module, sources, base, line, off, shape, oracle=None):
     return lines, gains
 
 
-def forward(module, mips, src, base, line, off, oracle=None, table=None, curve=None, core=None):
+def forward(module, mips, src, base, line, off, oracle=None, table=None, curve=None, core=None, light=None):
     """ray_bright (base) with the splats: the streak from (1 - s) src, the splat families added.
     table / curve: the splat's along-ray weights (splat_families), or None for the streak's.
-    core: CoreMLP's parameters (train_points.level), or None."""
+    core: CoreMLP's parameters (train_points.level), or None. light: SplatLightMLP's parameters
+    (the splat light budget, decision log 2026-12-07), or None."""
     sources, streak_src = detect(module, src)
     lines, gains = source_terms(module, sources, base, line, off, src.shape, oracle)
+    al = None if light is None else source_light(module, sources, light, src.shape)
     splat = splat_families(module, sources, lines, gains, base.detach(), off.profile, src.shape, table,
-                           curve)
+                           curve, al)
     return tp.glare(module, mips, src, base, "input", streak_src=streak_src, splat=splat, core=core)
 
 
@@ -294,27 +361,29 @@ def test_oracle(run, positions):
 
 
 # --------------------------------------------------------------------------- training
-def train(module, data, val_data, base, line0, off, args, rng, smooth0=None):
+def train(module, data, val_data, base, line0, off, args, rng, smooth0=None, light0=None):
     """Adam on LineMLP alone (and the smooth along-ray curve's (b, g) if smooth0 is given), one
     random training frame per step, ray_bright's objective. base carries gradient too (slangpy
     0.43.1's Vulkan backward needs the ray stack's DiffTensors to have gradient buffers, as
-    train_points), but only LineMLP (and the curve) is updated. Returns (line, smooth, curve, s)."""
+    train_points), but only LineMLP (and the curve, and SplatLightMLP if light0 is given) is
+    updated. Returns (line, smooth, curve, s, light)."""
     base = base.clone().requires_grad_(True)
     line = line0.clone().cuda().requires_grad_(True)
     smooth = None if smooth0 is None else smooth0.clone().cuda().requires_grad_(True)
-    optimizer = torch.optim.Adam([line] + ([smooth] if smooth is not None else []), lr=args.lr)
+    light = None if light0 is None else light0.clone().cuda().requires_grad_(True)
+    optimizer = torch.optim.Adam([line] + [t for t in (smooth, light) if t is not None], lr=args.lr)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, args.steps)
 
     def frames_loss(frames):
         with torch.no_grad():
-            return float(np.mean([tp.objective(forward(module, mips, src, base, line, off, curve=smooth),
+            return float(np.mean([tp.objective(forward(module, mips, src, base, line, off, curve=smooth, light=light),
                                                ref, src, args).item() for mips, src, ref in frames]))
 
     curve, t0 = [], time.perf_counter()
     for step in range(1, args.steps + 1):
         mips, src, ref = data[rng.integers(len(data))]
         optimizer.zero_grad()
-        out = forward(module, mips, src, base, line, off, curve=smooth)
+        out = forward(module, mips, src, base, line, off, curve=smooth, light=light)
         assert out.grad_fn is not None, "slangpy dropped autograd"
         loss = tp.objective(out, ref, src, args)
         loss.backward()
@@ -334,15 +403,15 @@ def train(module, data, val_data, base, line0, off, args, rng, smooth0=None):
                   + (f"  curve {np.round(smooth.detach().cpu().numpy(), 4).tolist()}"
                      if smooth is not None else ""), flush=True)
     return (line.detach(), None if smooth is None else smooth.detach(), curve,
-            time.perf_counter() - t0)
+            time.perf_counter() - t0, None if light is None else light.detach())
 
 
 def score(module, base, line, off, frame, size, ppd, mips, oracle=None, table=None, curve=None,
-          core=None):
+          core=None, light=None):
     img, ref, positions = frame
     mips_, src, _ = tp.prepare(module, img, mips=mips)
     with torch.no_grad():
-        out = forward(module, mips_, src, base, line, off, oracle, table, curve, core).cpu().numpy()
+        out = forward(module, mips_, src, base, line, off, oracle, table, curve, core, light).cpu().numpy()
         n = len(detect(module, src)[0])
     return tp.window_records(out, ref, positions, size, ppd), n
 
@@ -525,7 +594,7 @@ def curve_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir
         data = HostFrames(module, [tp.render(bank, sel, shape) for sel in frames], args.mips)
         val_img, val_ref, _ = scored["val"]
         val_data = HostFrames(module, [(val_img, val_ref)], args.mips)
-        line, smooth, curve, seconds = train(module, data, val_data, base, line0, off, args, rng, smooth0)
+        line, smooth, curve, seconds, _ = train(module, data, val_data, base, line0, off, args, rng, smooth0)
 
     results = {}
     runs = [("init", line0, smooth0)] + ([("trained", line, smooth)] if args.steps > 0 else [])
@@ -693,7 +762,7 @@ def prefit_run(module, args, bank, shape, frames, off, scored, size, ppd, out_di
     data = HostFrames(module, [tp.render(bank, sel, shape) for sel in frames], args.mips)
     val_img, val_ref, _ = scored["val"]
     val_data = HostFrames(module, [(val_img, val_ref)], args.mips)
-    line_t, curve_t, curve_log, seconds = train(module, data, val_data, base, line_p, off, args, rng, curve_s)
+    line_t, curve_t, curve_log, seconds, _ = train(module, data, val_data, base, line_p, off, args, rng, curve_s)
     with torch.no_grad():
         held_out["fine-tuned"] = line_table(
             module, {"x": line_targets(module, line_t, test_pos, shape).cpu().numpy()},
@@ -853,7 +922,7 @@ def rgb_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir, 
     data = HostFrames(module, [tp.render(bank, sel, shape) for sel in frames], args.mips)
     val_img, val_ref, _ = scored["val"]
     val_data = HostFrames(module, [(val_img, val_ref)], args.mips)
-    line_t, curve_t, curve_log, seconds = train(module, data, val_data, base, line_p, off, args, rng, curve_s)
+    line_t, curve_t, curve_log, seconds, _ = train(module, data, val_data, base, line_p, off, args, rng, curve_s)
     with torch.no_grad():
         tuned_test = line_targets(module, line_t, test_pos, shape).cpu().numpy()
     np.save(out_dir["fits"] / f"{name}_init_params.npy", torch.cat([base, line_p, curve_s]).cpu().numpy())
@@ -945,6 +1014,156 @@ def rgb_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir, 
     print("\n" + report)
 
 
+# ------------------------------------------------------------- the splat light budget (2026-12-07)
+BUDGET_START = "train_splat_prefit_w32_rgb_lr0.001"   # the current best's splat model (radial_glow's start)
+BUDGET_CONTROL_TOL = 1e-5
+BUDGET_A_HIGH = 0.8                                   # |a| above which a ray counts as near A_MAX (1)
+BUDGET_ORACLE = ("ray_light", "light_oracle_eval.json", "CG1")   # the held-out comparison's fits
+
+
+def light_summary(module, base, line_light, curve, off, positions, shape):
+    """At sources `positions`: per H bin, medians over (source, ray) of the grey ln gain a (the
+    channel mean), the tilt alpha and a_B - a_R (light_oracle.param_summary's keys); the share of
+    (source, ray, channel) with |a| > BUDGET_A_HIGH; and the light taken from each source's pixel
+    as a share of its splat light, per channel, sum_k gain_k splat_light_added_k,c."""
+    h, w = shape[:2]
+    pix = torch.tensor(np.asarray(positions, np.float32), device="cuda")
+    rays = spike_layout(module).rays
+    al = source_light(module, torch.cat([pix, torch.zeros(len(pix), 3, device="cuda")], 1), line_light, shape)
+    v = module.source_field(pixel=pix, size=spy.int2(w, h))
+    gains = torch.stack([module.ray_gain(v=v, params=base, offset=off.bright, ray=k) for k in range(rays)],
+                        1) / (rays / 2)
+    share = torch.zeros(len(pix), 3, device="cuda")
+    for k in range(rays):
+        fam = torch.full((len(pix),), k % 2, device="cuda", dtype=torch.int32)
+        for c in range(3):
+            added = module.splat_light_added_pass(al=torch.stack([al[:, k, c], al[:, k, 3]], -1).contiguous(),
+                                                  family=fam, params=base, profile=off.profile, curve=curve)
+            share[:, c] += gains[:, k] * added
+    al, share = al.cpu().numpy(), share.cpu().numpy()
+    H = np.array([tp.field_height(x, y, w, h) for x, y in positions])
+    out = {}
+    for name, lo_, hi in tp.BINS:
+        m = (H >= lo_) & (H < hi)
+        if not m.any():
+            continue
+        p = al[m].reshape(-1, 4)
+        out[name] = {"a": float(np.median(p[:, :3].mean(1))), "alpha": float(np.median(p[:, 3])),
+                     "a_b_minus_r": float(np.median(p[:, 2] - p[:, 0])),
+                     "a_high_share": float((np.abs(p[:, :3]) > BUDGET_A_HIGH).mean()),
+                     "taken_median": np.median(share[m], 0).tolist(), "taken_max": share[m].max(0).tolist(),
+                     "taken_min": share[m].min(0).tolist()}
+    return out
+
+
+def budget_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir, rng):
+    """--splat-budget (decision log 2026-12-07, a splat light budget design row, stage 2): from
+    BUDGET_START (LineRGBMLP and the curve), SplatLightMLP initialised from BrightMLP's hidden layer
+    with zero outputs (light_init), then SplatLightMLP, LineRGBMLP and the curve trained together;
+    no pre-fit. Control: the zero init reproduces BUDGET_START to BUDGET_CONTROL_TOL. Held out:
+    the factors at the test sources against the light oracle's CG1 fits. Writes
+    train_splat_budget{tag}{_eval.json, _params.npy, .md}; the weights file is
+    [ray_bright][LineRGBMLP][curve][SplatLightMLP] (split_splat with n_tail = SplatLightMLP's count)."""
+    tag = f"_lr{args.lr:g}" + (f"_seed{args.seed}" if args.seed else "")
+    name = f"train_splat_budget{tag}"
+    start = torch.from_numpy(np.load(out_dir["fits"] / f"{BUDGET_START}_params.npy")).cuda()
+    base, line_s, curve_s, _ = split_splat(module, start, off)
+    assert is_rgb(module, line_s), f"{BUDGET_START} has no per-channel lines"
+    light0 = light_init(module, base, off)
+    base_before = base.clone()
+
+    data = HostFrames(module, [tp.render(bank, sel, shape) for sel in frames], args.mips)
+    val_img, val_ref, _ = scored["val"]
+    val_data = HostFrames(module, [(val_img, val_ref)], args.mips)
+    line_t, curve_t, curve_log, seconds, light_t = train(module, data, val_data, base, line_s, off, args, rng,
+                                                         curve_s, light0)
+    assert torch.equal(base, base_before), "the frozen ray_bright weights changed"
+    np.save(out_dir["fits"] / f"{name}_params.npy", torch.cat([base, line_t, curve_t, light_t]).cpu().numpy())
+
+    # after training (slangpy fixes each entry point's differentiability at its first call)
+    results = {}
+    for which, ln, cv, lt in (("start", line_s, curve_s, None), ("init", line_s, curve_s, light0),
+                              ("trained", line_t, curve_t, light_t)):
+        records, n = score(module, base, ln, off, scored["test"], size, ppd, args.mips, curve=cv, light=lt)
+        val_records, _ = score(module, base, ln, off, scored["val"], size, ppd, args.mips, curve=cv, light=lt)
+        results[which] = {"summary": tp.summarize(records), "records": records, "sources": n,
+                          "val": {"flip": float(np.mean([r["flip"] for r in val_records])),
+                                  "records": val_records}}
+        s = results[which]["summary"]
+        print(f"{which}: val {results[which]['val']['flip']:.5f}  test {s['centre']['flip']:.4f} / "
+              f"{s['mid']['flip']:.4f} / {s['edge']['flip']:.4f}", flush=True)
+    with torch.no_grad():
+        core = {}
+        for which, ln, cv, lt in (("init", line_s, curve_s, light0), ("trained", line_t, curve_t, light_t)):
+            core[which] = float(np.mean([tp.ee_loss(forward(module, m, src, base, ln, off, curve=cv, light=lt),
+                                                    ref, src).item() for m, src, ref in data]))
+        test_pos = scored["test"][2]
+        held = {"init": light_summary(module, base, light0, curve_s, off, test_pos, shape),
+                "trained": light_summary(module, base, light_t, curve_t, off, test_pos, shape)}
+    print(f"core loss over the training frames: init {core['init']:.4e}, trained {core['trained']:.4e}",
+          flush=True)
+
+    current = json.loads((out_dir["eval"] / f"{BUDGET_START}_eval.json").read_text())["results"]["trained"]
+    bins = ("centre", "mid", "edge")
+    st, it, tr = results["start"], results["init"], results["trained"]
+    control = all(abs(it["summary"][b]["flip"] - st["summary"][b]["flip"]) <= BUDGET_CONTROL_TOL for b in bins) \
+        and abs(it["val"]["flip"] - st["val"]["flip"]) <= BUDGET_CONTROL_TOL
+    start_matches = all(abs(st["summary"][b]["flip"] - current["summary"][b]["flip"]) <= BUDGET_CONTROL_TOL
+                        for b in bins)
+    oracle = json.loads((Path(run_dir(tp.EXPERIMENT, args.run, "eval", BUDGET_ORACLE[0])) / BUDGET_ORACLE[1])
+                        .read_text())["fitted"][BUDGET_ORACLE[2]]
+    o_e, m_e = oracle["edge"]["a_b_minus_r"], held["trained"]["edge"]["a_b_minus_r"]
+    held_check = bool(np.sign(m_e) == np.sign(o_e) and abs(m_e - o_e) <= 0.5 * abs(o_e))
+    reading = {"control": bool(control), "start_reproduces_eval": bool(start_matches),
+               "held_out_b_minus_r": held_check,
+               "val_gain_vs_start": st["val"]["flip"] - tr["val"]["flip"],
+               "test_gain_vs_start": {b: st["summary"][b]["flip"] - tr["summary"][b]["flip"] for b in bins},
+               "core_loss": core}
+    print(f"control (the zero init reproduces the start to {BUDGET_CONTROL_TOL:g}): {control}; the start "
+          f"reproduces {BUDGET_START}'s eval: {start_matches}; held-out edge B - R: model {m_e:+.3f}, oracle "
+          f"{o_e:+.3f}: {held_check}", flush=True)
+
+    (out_dir["eval"] / f"{name}_eval.json").write_text(json.dumps({
+        "environment": environment(module.device), "args": vars(args), "start": BUDGET_START,
+        "offsets": off._asdict(), "light_param_count": light0.numel(),
+        "layout": "[ray_bright][LineRGBMLP][curve][SplatLightMLP]", "a_high": BUDGET_A_HIGH,
+        "seconds": seconds, "curve": curve_log, "held_out": held, "oracle_cg1": oracle,
+        "delta_coma": DELTA_COMA, "reading": reading, "results": results,
+        "current": {"summary": current["summary"], "val_flip": current["val"]["flip"]}}, indent=2))
+
+    rows = [(f"start ({BUDGET_START})", st["summary"]), ("zero light net (control)", it["summary"]),
+            ("**light budget trained**", tr["summary"])]
+    hl = ["| factors | bin | a (grey) | alpha | a_B - a_R | share |a| > " + f"{BUDGET_A_HIGH:g}"
+          + " | light taken R / G / B (median, max) |", "|---|---|---|---|---|---|---|"]
+    for b in bins:
+        v = held["trained"][b]
+        hl.append(f"| model | {b} | {v['a']:+.3f} | {v['alpha']:+.3f} | {v['a_b_minus_r']:+.3f} | "
+                  f"{v['a_high_share']:.1%} | " + " / ".join(f"{x:.3%}" for x in v["taken_median"]) + ", "
+                  + " / ".join(f"{x:.3%}" for x in v["taken_max"]) + " |")
+        o = oracle[b]
+        hl.append(f"| oracle CG1 | {b} | {o['a']:+.3f} | {o['alpha']:+.3f} | {o['a_b_minus_r']:+.3f} | | |")
+    report = (f"# Phase 2, ray splats: the splat light budget, stage 2 ({args.run})\n\n{tp.table(rows)}\n\n"
+              f"Validation frame mean FLIP: start {st['val']['flip']:.5f}, zero init {it['val']['flip']:.5f}, "
+              f"**trained {tr['val']['flip']:.5f}** (gain {reading['val_gain_vs_start']:+.5f}; delta_coma "
+              f"{DELTA_COMA:g}). Control (the zero init reproduces the start to {BUDGET_CONTROL_TOL:g}): "
+              f"**{control}**; the start reproduces {BUDGET_START}'s eval: **{start_matches}**. No glow: the rule "
+              f"is read at stage 4, after the glow refit (stage 3).\n\n"
+              f"Core loss (the 0.02-weighted encircled-energy term, unweighted, mean over the training frames): "
+              f"init {core['init']:.4e}, trained {core['trained']:.4e}.\n\n"
+              "## Light factors at the held-out test sources\n\n"
+              "Medians over (source, ray): ln gain a (channel mean), tilt alpha, a_B - a_R; the share of "
+              f"(source, ray, channel) with |a| > {BUDGET_A_HIGH:g}; the light taken from the source pixel as a "
+              "share of the source's splat light. The oracle's CG1 is fitted inside the current best (with "
+              "its glow).\n\n" + "\n".join(hl) + "\n\n"
+              f"Held-out check (edge a_B - a_R: the oracle's sign, within 50 % of its median): **{held_check}**.\n\n"
+              f"Design and predictions: decision log 2026-12-07 (a splat light budget design row). ray_bright "
+              f"frozen; from {BUDGET_START}, SplatLightMLP (BrightMLP's hidden layer, zero outputs), LineRGBMLP "
+              f"and the curve trained together, {args.steps} steps, lr {args.lr:g}, seed {args.seed}, "
+              f"{seconds:.0f} s.\n")
+    (out_dir["report"] / f"{name}.md").write_text(report, encoding="utf-8")
+    print("\n" + report)
+
+
 # ------------------------------------------------------------------------------------ views
 BASE_VIEWS =("blend", "blend_rgb", "tent_rgb", "wide_rgb", "spike_mix", "spike_mix_rgb", "cross",
               "bright")   # ray_bright's frozen maps, copied from its views (the splat changes none)
@@ -1027,6 +1246,9 @@ def main():
                     help="--prefit-lines: a line per colour channel (LineRGBMLP) copied from the "
                          "32-wide run, pre-fitted to rgb_targets.py's lines (decision log 2026-12-06, "
                          "splat line per colour channel row)")
+    ap.add_argument("--splat-budget", action="store_true",
+                    help="the splat light budget, stage 2 (decision log 2026-12-07): SplatLightMLP, "
+                         "LineRGBMLP and the curve trained from " + BUDGET_START)
     ap.add_argument("--steps", type=int, default=BASE_ARGS["steps"])
     ap.add_argument("--lr", type=float, default=BASE_ARGS["lr"])
     ap.add_argument("--seed", type=int, default=BASE_ARGS["seed"])
@@ -1068,6 +1290,9 @@ def main():
     if args.views:
         views_run(module, args, off, scored, out_dir)
         return
+    if args.splat_budget:
+        budget_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir, rng)
+        return
     if args.prefit_lines and args.line_rgb:
         rgb_run(module, args, bank, shape, frames, off, scored, size, ppd, out_dir, rng)
         return
@@ -1085,7 +1310,7 @@ def main():
         data = [tp.prepare(module, *tp.render(bank, sel, shape), mips=args.mips) for sel in frames]
         val_img, val_ref, _ = scored["val"]
         val_data = [tp.prepare(module, val_img, val_ref, mips=args.mips)]
-        line, _, curve, seconds = train(module, data, val_data, base, line0, off, args, rng)
+        line, _, curve, seconds, _ = train(module, data, val_data, base, line0, off, args, rng)
         for name, p in (("init", line0), ("trained", line)):
             records, n = score(module, base, p, off, scored["test"], size, ppd, args.mips)
             val_records, _ = score(module, base, p, off, scored["val"], size, ppd, args.mips)

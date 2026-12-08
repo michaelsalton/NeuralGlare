@@ -457,6 +457,42 @@ float along_curve_pass(int family, int d, Tensor<float, 1> params, int profile,
     return along_weight_curve(p, profile, c, 0, family, d);
 }
 
+// SplatLightMLP's (inputs, hidden, outputs, PARAM_COUNT) (glare.slang; research only).
+int4 splat_light_sizes()
+{
+    return int4(SplatLightMLP.IN_SIZE, SplatLightMLP.HIDDEN_SIZE, SplatLightMLP.OUT_SIZE,
+                SplatLightMLP.PARAM_COUNT);
+}
+
+// The splat light budget (decision log 2026-12-07, a splat light budget design row): ray `ray`'s
+// (a_R, a_G, a_B, alpha) at field vectors v.
+[Differentiable]
+float4 splat_light_pass(float2 v, DiffTensor<float, 1> params, int offset, int ray)
+{
+    TensorParams p = { params };
+    float o[SPLAT_LIGHT_OUT] = splat_light_params(v, p, offset, ray);
+    return float4(o[0], o[1], o[2], o[3]);
+}
+
+// One channel's factor at integer distance d, al = (a, alpha): torch gathers it per element at
+// splat_d0 and splat_d0 + 1, as the along-ray weights.
+[Differentiable]
+float splat_light_factor_pass(float2 al, int d)
+{
+    return splat_light_factor(al.x, al.y, d);
+}
+
+// The light al = (a, alpha) adds to one ray of family `family`, per unit of its light; the
+// profile logits in params (no gradient) at `profile`, the curve's (b, g) in curve (gradient).
+[Differentiable]
+float splat_light_added_pass(float2 al, int family, Tensor<float, 1> params, int profile,
+                             DiffTensor<float, 1> curve)
+{
+    FixedParams p = { params };
+    TensorParams c = { curve };
+    return splat_light_added(p, profile, c, 0, family, al.x, al.y);
+}
+
 // splat_d0: the along-ray table index below each offset, so torch gathers w0 = W(d0), w1 = W(d0 + 1).
 int splat_d0_pass(float2 off, int ray)
 {

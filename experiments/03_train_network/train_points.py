@@ -692,12 +692,13 @@ def summarize(records):
     return cell
 
 
-def strongest_baselines(run):
+def strongest_baselines(run, baselines=None):
     """Phase 0 point-grid summaries: per baseline, whichever fit (squared or absolute log
     loss, metrics.LOG_LOSSES) has the lower mean FLIP over the H bins, i.e. the strongest
     tuned baseline (decision log 2026-11-03). The absolute-loss pyramid fit turns bloom off,
-    so this is the squared-loss pyramid today. Returns (summaries, fit loss per baseline,
-    the squared-loss gap_eval for the shared settings)."""
+    so this is the squared-loss pyramid today. baselines: gap_eval's baseline names, COMPARE's
+    by default. Returns (summaries, fit loss per baseline, the squared-loss gap_eval for the
+    shared settings)."""
     gaps = {loss: json.loads((ROOT / "outputs" / "01_gap_study" / run / "eval" /
                               f"gap_eval{m.fit_suffix(loss)}.json").read_text())
             for loss in m.LOG_LOSSES}
@@ -710,8 +711,9 @@ def strongest_baselines(run):
         return np.mean([gaps[loss]["summary"]["synthetic"][b][c]["flip"]
                         for c in ("centre", "mid", "edge")])
 
-    fit = {b: min(gaps, key=lambda loss: mean_flip(loss, b)) for b in COMPARE}  # ties: sq
-    return ({b: gaps[fit[b]]["summary"]["synthetic"][b] for b in COMPARE}, fit, gaps["sq"])
+    baselines = COMPARE if baselines is None else baselines
+    fit = {b: min(gaps, key=lambda loss: mean_flip(loss, b)) for b in baselines}  # ties: sq
+    return ({b: gaps[fit[b]]["summary"]["synthetic"][b] for b in baselines}, fit, gaps["sq"])
 
 
 def verdict(model, phase0):

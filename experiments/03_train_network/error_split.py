@@ -45,10 +45,11 @@ import ceiling as cl
 import train_glow as tg
 import train_points as tp  # puts 02_slang_plumbing on sys.path
 import train_splat as ts
+from current_best import CURRENT_BEST
 from train_levels import environment
 
 STUDY = "error_split"
-MODEL = ("radial_glow", "train_glow_on_train_splat_prefit_w32_lr0.001_lr0.001")   # the current best (decision log 2026-12-06)
+MODEL = CURRENT_BEST[:2]       # (study, run): the current best, current_best.py's single pointer
 RADII = (cl.ANNULUS_PX, 32.0, 63.0)                      # near / mid / corner split of rays and gaps
 DELTA_COMA = 2.18e-4
 
@@ -129,13 +130,19 @@ def outside(out, ref, positions, K, size):
 
 def model_output(module, run, img, ref):
     """MODEL's output on a frame: the splat model's parts and the retrained glow (train_glow.py
-    --on-splat), its weights file split as [ray_bright][LineMLP][curve][GlowMLP][glow profile]."""
+    --on-splat), its weights file split as [ray_bright][LineMLP][curve][GlowMLP][glow profile],
+    or with the splat light budget (decision log 2026-12-07) [ray_bright][LineRGBMLP][curve]
+    [SplatLightMLP][glow], told apart by size."""
     full = torch.from_numpy(np.load(Path(run_dir(tp.EXPERIMENT, run, "fits", MODEL[0]))
                                     / f"{MODEL[1]}_params.npy")).cuda()
     n_levels = tp.level_count(tp.prepare(module, np.zeros(img.shape, np.float32), mips=1)[0])
     off = ts.offsets(module, n_levels)
-    base, line, curve, glow = ts.split_splat(module, full, off, tg.glow_layout(module).param_count)
-    splat = (line, curve)
+    n_glow = tg.glow_layout(module).param_count
+    budget = full.numel() - off.line - ts.N_CURVE - n_glow not in ts.line_sizes(module)
+    n_light = ts.light_mlp(module).param_count if budget else 0
+    base, line, curve, tail = ts.split_splat(module, full, off, n_light + n_glow)
+    light, glow = tail[:n_light].contiguous(), tail[n_light:].contiguous()
+    splat = (line, curve, light) if budget else (line, curve)
     mips, src, ref_t = tp.prepare(module, img, ref, mips=1)
     frame = tg.frozen_parts(module, mips, src, ref_t, base, off, splat)
     with torch.no_grad():

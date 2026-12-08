@@ -152,16 +152,18 @@ def glow_chain(module, src, k=tp.RAY_PRE_EXPOSURE, levels=None):
 
 
 def frozen_parts(module, mips, src, ref, base, off, splat=None):
-    """ray_bright's parts of a frame, and the glow's chain. splat: (LineMLP, curve), the splat
-    model's (train_splat.forward): the rays streaked from (1 - s) src, and the splat family sums."""
+    """ray_bright's parts of a frame, and the glow's chain. splat: (LineMLP, curve) or (LineMLP,
+    curve, SplatLightMLP), the splat model's (train_splat.forward): the rays streaked from
+    (1 - s) src, and the splat family sums (with the light budget, decision log 2026-12-07)."""
     h, w = src.shape[:2]
     with torch.no_grad():
         streak_src, se, so = None, None, None
         if splat is not None:
             sources, streak_src = ts.detect(module, src)
             lines, gains = ts.source_terms(module, sources, base, splat[0], off, src.shape)
+            al = None if len(splat) < 3 else ts.source_light(module, sources, splat[2], src.shape)
             se, so = ts.splat_families(module, sources, lines, gains, base, off.profile, src.shape,
-                                       curve=splat[1])
+                                       curve=splat[1], light=al)
         b, rays = tp.glare(module, mips, src, base, "input", streak_src=streak_src, parts=True)
         fam = [module.stack_family_pass(texel=spy.grid((h, w)), out_size=spy.int2(w, h), rays=rays,
                                         params=base, offset=off.spike, family=f) for f in (0, 1)]
@@ -422,9 +424,12 @@ def on_splat_run(module, args, tag, split, bank, shape, scored, size, ppd, off, 
     evals = lambda study: Path(run_dir(tp.EXPERIMENT, args.run, "eval", study))
     full = torch.from_numpy(np.load(fits(splat_base[0]) / f"{splat_base[1]}_params.npy")).cuda()
     ray_bright = torch.from_numpy(np.load(fits(BASE[0]) / f"{BASE[1]}_params.npy")).cuda()
-    base, line, curve, _ = ts.split_splat(module, full, off)
+    # a splat light budget model (train_splat.py --splat-budget) ends with SplatLightMLP
+    budget = full.numel() - off.line - ts.N_CURVE not in ts.line_sizes(module)
+    n_light = ts.light_mlp(module).param_count if budget else 0
+    base, line, curve, light = ts.split_splat(module, full, off, n_light)
     assert torch.equal(base, ray_bright), "the splat model's base isn't ray_bright's"
-    splat = (line, curve)
+    splat = (line, curve, light) if budget else (line, curve)
     glow_start = tuple(args.glow_start.split("/")) if args.glow_start else GLOW_START
     started = torch.from_numpy(np.load(fits(glow_start[0]) / f"{glow_start[1]}_params.npy")).cuda()
     assert torch.equal(started[:off.line], ray_bright), "the glow run's base isn't ray_bright's"

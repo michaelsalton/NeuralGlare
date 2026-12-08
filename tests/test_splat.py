@@ -357,6 +357,166 @@ def test_curve_gradient_matches_finite_difference(module):
         assert curve.grad[i].item() == pytest.approx((f[1] - f[0]) / (2 * h), rel=0.02, abs=1e-5)
 
 
+# ---- the splat light budget (decision log 2026-12-07): f_c(d) = e^{a_c} (max(d, 9) / 16)^alpha
+LIGHT_D0, LIGHT_A_MAX = 9, 1.0
+
+
+def numpy_light_factor(a, alpha, d):
+    return np.exp(a + alpha * np.log(np.maximum(d, LIGHT_D0) / 16.0))
+
+
+def light_pass(module, field, p, ray):
+    t = torch.from_numpy(np.ascontiguousarray(p)).cuda().requires_grad_(True)
+    return module.splat_light_pass(v=torch.from_numpy(field).cuda(), params=t, offset=0, ray=ray)
+
+
+def light_added(module, al, family, logits, curve):
+    """splat_light_added_pass for rows of al = (a, alpha), with al and curve requiring grad."""
+    al = torch.as_tensor(np.asarray(al, dtype=np.float32)).cuda().reshape(-1, 2).contiguous()
+    fam = torch.full((al.shape[0],), family, dtype=torch.int32, device="cuda")
+    return module.splat_light_added_pass(al=al.requires_grad_(True), family=fam, params=logits, profile=0,
+                                         curve=curve)
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [0, 1, 4, 9])
+def test_splat_light_mlp_matches_numpy(module, ray):
+    """splat_light_pass is MLP<3, 8, 4> on line_input, the colour scales a_c bounded by
+    A_MAX tanh(./A_MAX) and the exponent alpha left raw."""
+    v = module.splat_light_sizes()
+    n_in, hidden, n_out, count = int(v.x), int(v.y), int(v.z), int(v.w)
+    assert (n_in, hidden, n_out) == (3, 8, 4)
+    assert count == n_in * hidden + hidden + hidden * n_out + n_out
+    rng = np.random.default_rng(40 + ray)
+    p = rng.normal(0.0, 1.0, count).astype(np.float32)
+    field = rng.uniform(-1.0, 1.0, (16, 2)).astype(np.float32)
+    raw = numpy_line_mlp(p, field, ray, n_in, hidden, n_out)
+    want = np.concatenate([LIGHT_A_MAX * np.tanh(raw[:, :3] / LIGHT_A_MAX), raw[:, 3:]], 1)
+    assert np.abs(raw[:, :3]).max() > LIGHT_A_MAX                     # the bound is exercised
+    got = light_pass(module, field, p, ray).detach().cpu().numpy()
+    np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-5)
+
+
+@needs_cuda
+def test_zero_light_net_is_the_current_splat(module):
+    """Zero output weights and biases (the init): a_c = alpha = 0, so f = 1 at every distance and
+    no light is added, whatever the hidden layer."""
+    v = module.splat_light_sizes()
+    n_in, hidden, count = int(v.x), int(v.y), int(v.w)
+    rng = np.random.default_rng(50)
+    p = rng.normal(0.0, 1.0, count).astype(np.float32)
+    p[n_in * hidden + hidden:] = 0.0
+    field = rng.uniform(-1.0, 1.0, (16, 2)).astype(np.float32)
+    for ray in (0, 7):
+        assert np.all(light_pass(module, field, p, ray).detach().cpu().numpy() == 0.0)
+    d = torch.arange(64, dtype=torch.int32, device="cuda")
+    al = torch.zeros(64, 2, device="cuda").requires_grad_(True)
+    assert torch.all(module.splat_light_factor_pass(al=al, d=d) == 1.0)
+    curve = torch.tensor(CURVE, dtype=torch.float32, device="cuda").requires_grad_(True)
+    for f in (0, 1):
+        assert torch.all(light_added(module, [0.0, 0.0], f, profile(7), curve) == 0.0)
+
+
+@needs_cuda
+def test_light_factor_matches_numpy(module):
+    rng = np.random.default_rng(51)
+    al = rng.uniform(-1.0, 1.0, (64, 2)).astype(np.float32)
+    d = np.arange(64)
+    got = module.splat_light_factor_pass(al=torch.from_numpy(al).cuda().requires_grad_(True),
+                                         d=torch.from_numpy(d.astype(np.int32)).cuda())
+    want = numpy_light_factor(al[:, 0], al[:, 1], d)
+    np.testing.assert_allclose(got.detach().cpu().numpy(), want, rtol=1e-5)
+    one = torch.tensor([[0.3, -0.7]], device="cuda").expand(64, 2).contiguous()
+    got = module.splat_light_factor_pass(al=one, d=torch.from_numpy(d.astype(np.int32)).cuda()).cpu().numpy()
+    assert np.all(got[:LIGHT_D0] == got[LIGHT_D0]) and got[LIGHT_D0 + 1] < got[LIGHT_D0]  # flat near part
+
+
+@needs_cuda
+def test_light_added_is_the_curves_weighted_factor(module):
+    """splat_light_added = sum_d W_f(d) (f(d) - 1) with W_f the along-ray curve: the light the
+    factor adds to one ray, per unit of the source's ray light."""
+    logits = profile(7)
+    curve = torch.tensor(CURVE, dtype=torch.float32, device="cuda").requires_grad_(True)
+    table = curve_table(module, logits, curve).detach().cpu().numpy()
+    al = np.array([[0.4, -0.3], [-0.5, 0.6], [0.1, 0.0]], dtype=np.float32)
+    for f in (0, 1):
+        got = light_added(module, al, f, logits, curve).detach().cpu().numpy()
+        want = [(table[f] * (numpy_light_factor(a, b, np.arange(64)) - 1.0)).sum() for a, b in al]
+        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-7)
+
+
+@needs_cuda
+@pytest.mark.parametrize("ray", [0, 1])
+def test_scaled_line_adds_exactly_the_budgeted_light(module, ray):
+    """Drawing the ray with W_f f instead of W_f (the gathered path, as train_splat.py draws it)
+    adds splat_light_added's light to the frame: what Stage 2 subtracts at the source pixel."""
+    logits = profile(7)
+    curve = torch.tensor(CURVE, dtype=torch.float32, device="cuda").requires_grad_(True)
+    table = curve_table(module, logits, curve).detach()
+    a, alpha = 0.3, -0.4
+    scale = torch.from_numpy(numpy_light_factor(a, alpha, np.arange(64)).astype(np.float32)).cuda()
+    off = window()
+    lp = torch.tensor(LP, dtype=torch.float32, device="cuda").expand(*off.shape[:2], 4).contiguous()
+    d0 = module.splat_d0_pass(off=off, ray=ray).long()
+    drawn = []
+    for t in (table, table * scale):
+        pad = torch.nn.functional.pad(t, (1, 1))[ray % 2]
+        w = torch.stack([pad[(d0 + k).clamp(0, 65)] for k in (1, 2)], -1)
+        ow = torch.cat([off, w], -1).contiguous().requires_grad_(True)
+        drawn.append(module.splat_line_w_pass(ow=ow, ray=ray, lp=lp.clone().requires_grad_(True)).sum().item())
+    added = light_added(module, [a, alpha], ray % 2, logits, curve).item()
+    assert drawn[1] - drawn[0] == pytest.approx(added, rel=1e-3 if ray % 2 == 0 else 2e-2)
+
+
+@needs_cuda
+def test_light_gradients_match_finite_difference(module):
+    """splat_light_added_pass's backward on al = (a, alpha) and on the curve, and
+    splat_light_factor_pass's on al, against central differences."""
+    logits, h = profile(7), 1e-3
+    al0 = np.array([[0.4, -0.3], [-0.5, 0.6]], dtype=np.float32)
+    curve0 = np.array(CURVE, dtype=np.float32)
+
+    def f(al, curve, family):
+        fam = torch.full((al.shape[0],), family, dtype=torch.int32, device="cuda")
+        return (module.splat_light_added_pass(al=al, family=fam, params=logits, profile=0, curve=curve)
+                * torch.tensor([0.7, 1.3], device="cuda")).sum()
+
+    for family in (0, 1):
+        al = torch.from_numpy(al0).cuda().requires_grad_(True)
+        curve = torch.from_numpy(curve0).cuda().requires_grad_(True)
+        f(al, curve, family).backward()
+        with torch.no_grad():
+            for i in range(2):
+                for j in range(2):
+                    e = torch.zeros(2, 2, device="cuda")
+                    e[i, j] = h
+                    base = torch.from_numpy(al0).cuda()
+                    fd = (f(base + e, torch.from_numpy(curve0).cuda(), family)
+                          - f(base - e, torch.from_numpy(curve0).cuda(), family)) / (2 * h)
+                    assert al.grad[i, j].item() == pytest.approx(fd.item(), rel=1e-2, abs=1e-5), (family, i, j)
+            for i in range(4):
+                e = torch.zeros(4, device="cuda")
+                e[i] = h
+                c = torch.from_numpy(curve0).cuda()
+                fd = (f(torch.from_numpy(al0).cuda(), c + e, family)
+                      - f(torch.from_numpy(al0).cuda(), c - e, family)) / (2 * h)
+                assert curve.grad[i].item() == pytest.approx(fd.item(), rel=2e-2, abs=1e-5), (family, i)
+
+    d = torch.arange(64, dtype=torch.int32, device="cuda")
+    weight = torch.linspace(0.5, 1.5, 64, device="cuda")
+    al0 = np.random.default_rng(52).uniform(-0.5, 0.5, (64, 2)).astype(np.float32)
+    al = torch.from_numpy(al0).cuda().requires_grad_(True)
+    (module.splat_light_factor_pass(al=al, d=d) * weight).sum().backward()
+    with torch.no_grad():
+        for j in range(2):
+            e = torch.zeros(64, 2, device="cuda")
+            e[:, j] = h
+            base = torch.from_numpy(al0).cuda()
+            fd = ((module.splat_light_factor_pass(al=base + e, d=d)
+                   - module.splat_light_factor_pass(al=base - e, d=d)) / (2 * h) * weight).cpu().numpy()
+            np.testing.assert_allclose(al.grad[:, j].cpu().numpy(), fd, rtol=1e-2, atol=1e-5)
+
+
 @needs_cuda
 def test_line_sits_at_mu_with_width_sigma(module):
     a, b, ap, bp = LP

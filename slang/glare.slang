@@ -717,6 +717,55 @@ public float along_weight_curve<P : IParams, Q : IParams>(P params, no_diff int 
     return curve_shape(d, b, g) * (far / shape);
 }
 
+// ------------------------------------------------------ the splat light budget (2026-12-07)
+// Research only (decision log 2026-12-07, a splat light budget design row). Ray k of a splat
+// source scales its light per channel c by
+//     f_c(d) = e^{a_c} t(d),   t(d) = (max(d, SPLAT_CURVE_D0) / SPLAT_D0)^alpha
+// on top of BrightMLP's gain, with (a_R, a_G, a_B, alpha) = SplatLightMLP(e . v, n . v, family)
+// (BrightMLP's inputs; a = A tanh(raw / A), so a ray's light changes by at most e^A). f may add
+// light: the light it adds to a ray, per unit of the ray's light (L_c s g_k / 7), is
+// splat_light_added, and the composite takes it back at the source's own pixel, so every source
+// keeps its light. Zero output (a = alpha = 0) is the splat without it.
+public static const int SPLAT_LIGHT_HIDDEN = 8;         // BrightMLP's width: the init copies it
+public static const int SPLAT_LIGHT_OUT = CHANNELS + 1;  // a_R, a_G, a_B, alpha
+public static const float SPLAT_LIGHT_A_MAX = 1.0;
+public typealias SplatLightMLP = MLP<3, SPLAT_LIGHT_HIDDEN, SPLAT_LIGHT_OUT>;
+
+// Ray `ray`'s (a_R, a_G, a_B, alpha) at field vector v, a bounded.
+[Differentiable]
+public float[SPLAT_LIGHT_OUT] splat_light_params<P : IParams>(no_diff float2 v, P params,
+                                                              no_diff int offset, no_diff int ray)
+{
+    float x[3] = no_diff line_input(v, ray);
+    float o[SPLAT_LIGHT_OUT] = SplatLightMLP.eval(params, offset, x);
+    [ForceUnroll]
+    for (int c = 0; c < CHANNELS; ++c)
+        o[c] = SPLAT_LIGHT_A_MAX * tanh(o[c] / SPLAT_LIGHT_A_MAX);
+    return o;
+}
+
+// One channel's factor f = e^a t(d) at integer distance d along the ray.
+[Differentiable]
+public float splat_light_factor(float a, float alpha, no_diff int d)
+{
+    return exp(a + alpha * log(float(max(d, SPLAT_CURVE_D0)) / SPLAT_D0));
+}
+
+// The light the factor (a, alpha) adds to one ray of family `family`, per unit of the ray's light:
+// sum over the splat's reach of W(d) (f(d) - 1), W the curve's along-ray weights.
+[Differentiable]
+public float splat_light_added<P : IParams, Q : IParams>(P params, no_diff int profile, Q curve,
+                                                         no_diff int offset, no_diff int family,
+                                                         float a, float alpha)
+{
+    float sum = 0.0;
+    [MaxIters(SPLAT_REACH)]
+    for (int d = 0; d < SPLAT_REACH; ++d)
+        sum += along_weight_curve(params, profile, curve, offset, family, d)
+               * (splat_light_factor(a, alpha, d) - 1.0);
+    return sum;
+}
+
 // A line with given along-ray weights w0, w1 at splat_d0 and splat_d0 + 1 (0 where it doesn't
 // reach): training gathers them per element from an along_weight_curve table, so their gradients
 // don't contend.

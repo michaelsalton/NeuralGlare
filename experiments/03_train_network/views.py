@@ -143,7 +143,15 @@ STUDY_RUNS = {
         ("ray_bright", "_bright_abs_fitted_lr0.001_ee0.02_mips1", "ray_bright"),
         ("radial_glow", "train_glow_onsplat_lr0.001", "LineMLP 8 + glow (previous best)"),
         ("radial_glow", "train_glow_on_train_splat_prefit_w32_lr0.001_lr0.001",
-         "LineMLP 32 + glow (current best)"),
+         "LineMLP 32 + glow"),
+    ],
+    "splat_budget": [                   # decision log 2026-12-07: the splat light budget
+        ("ray_bright", "_bright_abs_fitted_lr0.001_ee0.02_mips1", "ray_bright"),
+        ("radial_glow", "train_glow_on_train_splat_prefit_w32_lr0.001_lr0.001", "LineMLP 32 + glow"),
+        ("radial_glow", "train_glow_on_train_splat_prefit_w32_rgb_lr0.001_lr0.001",
+         "per-colour lines + glow (previous best)"),
+        ("radial_glow", "train_glow_on_train_splat_budget_lr0.001_lr0.001",
+         "+ splat light budget + glow (current best)"),
     ],
     "efficiency": [                     # 2026-11-24: ray_bright's engine variants, one set of weights
         ("ray_bright", "_bright_abs_fitted_lr0.001_ee0.02_mips1",
@@ -220,15 +228,16 @@ def load_unity(tag, pos):
     return np.stack([view_crop(out, x, y) for x, y in pos]), info
 
 
-def baseline_crops(run, fit, pos):
-    """Phase 0's strongest tuned baselines (the fit train_points chose) and the exact
-    reference, cropped around the view sources exactly like the runs' outputs."""
+def baseline_crops(run, fit, pos, baselines=BASELINES):
+    """Phase 0's strongest tuned baselines (the fit train_points chose; `baselines`: evaluate_gap
+    names, BASELINES' by default) and the exact reference, cropped around the view sources
+    exactly like the runs' outputs."""
     img = read_hdr(str(ROOT / "data" / "inputs" / "pointgrid.exr"))[..., :3].astype(np.float64)
     ref = read_hdr(str(ROOT / REFS[run] / "pointgrid_ref_exact.exr"))[..., :3]
     ps = PSFSet(psf_path(run))
     fits = run_dir("01_gap_study", run, "fits")
     crops = {"reference": np.stack([view_crop(ref, x, y) for x, y in pos])}
-    for b in BASELINES:
+    for b in baselines:
         render, _ = load_baselines(fits, ps, m.fit_suffix(fit[b]))
         out = render[b](img)
         crops[b] = np.stack([view_crop(out, x, y) for x, y in pos])
@@ -247,7 +256,7 @@ def grid(rows, cols, title):
 
 def label_grid(axes, names, hs):
     for ax, name in zip(axes[0], names):
-        ax.set_title(textwrap.fill(name, 22), fontsize=8)
+        ax.set_title(textwrap.fill(name, 22, break_on_hyphens=False), fontsize=8)
     for ax, h in zip(axes[:, 0], hs):
         ax.set_ylabel(f"H = {h:.2f}", fontsize=9)
 
